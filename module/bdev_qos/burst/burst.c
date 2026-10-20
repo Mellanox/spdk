@@ -1526,8 +1526,14 @@ bdev_burst_qos_channel_put(struct spdk_bdev_qos_channel_impl *qos_ch_impl)
 	struct bdev_burst_qos_poll_group *bgroup = bqos_ch->bgroup;
 	int i;
 
+	/* The drain resumes from next_ch, and a NULL cursor means "start at the
+	 * head". Advance to the following channel first, so destroying the one
+	 * the cursor points at does not hand the next drain back to the channels
+	 * already served. The tail has no successor, and NULL is the right value
+	 * there.
+	 */
 	if (bgroup->next_ch == bqos_ch) {
-		bgroup->next_ch = NULL;
+		bgroup->next_ch = TAILQ_NEXT(bqos_ch, link);
 	}
 	TAILQ_REMOVE(&bgroup->bqos_ch_list, bqos_ch, link);
 
