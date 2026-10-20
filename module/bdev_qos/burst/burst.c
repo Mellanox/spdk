@@ -354,17 +354,26 @@ bdev_qos_metric_is_iops(enum bdev_qos_metric metric)
 	}
 }
 
+/*
+ * Add to_add to *value and saturate at cap. The return value is the part of
+ * the sum that did not fit.
+ */
 static inline uint64_t
 atomic_add_capped(uint64_t *value, uint64_t to_add, uint64_t cap)
 {
 	uint64_t current, new, potential, overflow;
+	bool wrapped;
 
 	current = __atomic_load_n(value, __ATOMIC_RELAXED);
 	while (true) {
 		potential = current + to_add;
-		if (potential > cap) {
+		wrapped = potential < current;
+		if (wrapped || potential > cap) {
 			new = cap;
-			overflow = potential - cap;
+			/* potential - cap is exact modulo 2^64. It only falls short when
+			 * the sum wrapped and the true excess is 2^64 or more.
+			 */
+			overflow = (wrapped && potential >= cap) ? UINT64_MAX : potential - cap;
 		} else {
 			new = potential;
 			overflow = 0;
