@@ -1257,6 +1257,24 @@ local_token_bucket_queue_io(struct local_token_bucket *local_bucket,
 }
 
 /*
+ * Stop counting throttled_ticks once nothing is queued anymore. This only
+ * updates statistics.
+ *
+ * Anything that removes I/Os from the queue has to call this. The retry path
+ * does, but so do abort and unblock, which can empty the queue without a
+ * retry. Otherwise throttle_start_tsc stays set and every stats read keeps
+ * adding time to throttled_ticks for the rest of the channel's life.
+ */
+static void
+local_token_bucket_stop_throttled_ticks(struct local_token_bucket *local_bucket)
+{
+	if (TAILQ_EMPTY(&local_bucket->queued_io) && local_bucket->throttle_start_tsc != 0) {
+		local_bucket->stat.throttled_ticks += spdk_get_ticks() - local_bucket->throttle_start_tsc;
+		local_bucket->throttle_start_tsc = 0;
+	}
+}
+
+/*
  * This function is called after the global token has been refilled, to spend
  * the new tokens by attempting as many queued I/Os as the rate limiter allows.
  * The original ordering is preserved.
@@ -1280,11 +1298,7 @@ local_token_bucket_retry_queued_io(struct local_token_bucket *local_bucket, uint
 		}
 	}
 
-	/* If the queue drained fully, close the throttle window and accumulate time. */
-	if (TAILQ_EMPTY(&local_bucket->queued_io) && local_bucket->throttle_start_tsc != 0) {
-		local_bucket->stat.throttled_ticks += spdk_get_ticks() - local_bucket->throttle_start_tsc;
-		local_bucket->throttle_start_tsc = 0;
-	}
+	local_token_bucket_stop_throttled_ticks(local_bucket);
 
 	return budget;
 }
@@ -1293,7 +1307,12 @@ static bool
 local_token_bucket_abort_queued_io(struct local_token_bucket *local_bucket,
 				   struct spdk_bdev_io *bio_to_abort)
 {
-	return spdk_bdev_abort_queued_io(&local_bucket->queued_io, bio_to_abort);
+	bool aborted;
+
+	aborted = spdk_bdev_abort_queued_io(&local_bucket->queued_io, bio_to_abort);
+	local_token_bucket_stop_throttled_ticks(local_bucket);
+
+	return aborted;
 }
 
 static void
@@ -1301,6 +1320,7 @@ local_token_bucket_abort_all_queued_io(struct local_token_bucket *local_bucket,
 				       struct spdk_bdev_channel *bdev_ch)
 {
 	spdk_bdev_abort_all_queued_io(&local_bucket->queued_io, bdev_ch);
+	local_token_bucket_stop_throttled_ticks(local_bucket);
 }
 
 static void
@@ -1308,6 +1328,7 @@ local_token_bucket_unblock_all_queued_io(struct local_token_bucket *local_bucket
 		struct spdk_bdev_channel *bdev_ch)
 {
 	spdk_bdev_unblock_all_queued_io(&local_bucket->queued_io, bdev_ch);
+	local_token_bucket_stop_throttled_ticks(local_bucket);
 }
 
 static void
