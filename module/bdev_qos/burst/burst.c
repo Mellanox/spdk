@@ -760,8 +760,6 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 		return -EINVAL;
 	}
 
-	global_bucket->mode = qos_mode;
-
 	if (bdev_qos_metric_is_iops(global_bucket->metric)) {
 		min_rate = BDEV_QOS_MIN_IO_PER_SEC;
 	} else {
@@ -794,6 +792,19 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 		avg_rate += min_rate - complement;
 		SPDK_WARNLOG("Round up it to %" PRIu64 "\n", avg_rate);
 	}
+
+	/* Compare with the rounded avg_rate, which is the rate the bucket stores. */
+	if (qos_mode == BDEV_QOS_MODE_EARNED_BURST &&
+	    max_burst_rate != 0 && max_burst_rate < avg_rate) {
+		SPDK_ERRLOG("max_burst_rate %" PRIu64 " is below avg_rate %" PRIu64 ".\n",
+			    max_burst_rate, avg_rate);
+		return -EINVAL;
+	}
+
+	/* Keep every rejection above this line, so that a rejected limit leaves
+	 * the current one unchanged.
+	 */
+	global_bucket->mode = qos_mode;
 
 	global_bucket->last_refill_ticks = g_qos_mgr.ticks;
 
@@ -901,8 +912,6 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 			SPDK_WARNLOG("EARNED_BURST: max_burst_rate unset, defaulting to avg_rate — "
 				     "no burst credits will accumulate. Set max_burst_rate > avg_rate "
 				     "to enable bursting.\n");
-		} else if (max_burst_rate < avg_rate) {
-			return -EINVAL;
 		}
 
 		if (max_burst_time_in_sec == 0) {
