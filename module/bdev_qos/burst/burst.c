@@ -935,8 +935,8 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 		steady_bucket->capacity = global_bucket->income_per_refill +
 					  global_bucket->transfer_per_refill;
 
-		/* Burst bucket holds the savings for the burst duration beyond
-		 * the first second.
+		/* Savings cover the excess over avg_rate for the whole burst. The steady
+		 * bucket only stages one refill of that excess.
 		 */
 		burst_bucket->capacity = (max_burst_rate - avg_rate) * max_burst_time_in_sec;
 
