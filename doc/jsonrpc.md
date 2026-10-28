@@ -4820,6 +4820,7 @@ They can be overridden if they are given by the RPC bdev_nvme_attach_controller.
  enable_flush               | Optional   | boolean | If true, pass flush to nvme devices when volatile write cache is present. Default : `false`.
  rdma_initial_cq_size       | Optional   | number  | Set the initial size of a rdma completion queue.
  detach_ctrlr_timeout_sec   | Optional   | number  | Time to wait until NVMe controller is detached. Default: 10 seconds.
+ disable_media_error_retry  | Optional   | boolean | If true, skip `bdev_retry_count` retries on media errors (SCT 2h), leaving them to the upper layer. Default: `false`.
 
 #### Example
 

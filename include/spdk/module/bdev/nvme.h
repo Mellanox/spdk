@@ -116,8 +116,15 @@ struct spdk_bdev_nvme_opts {
 	uint8_t reserved141[3];
 	uint32_t rdma_initial_cq_size;
 	uint32_t detach_ctrlr_timeout_sec;
+	/* Complete I/O that fails with a media or data integrity error (SCT 2h)
+	 * without bdev_retry_count retries, so that the upper layer applies its
+	 * own retry policy.
+	 */
+	bool disable_media_error_retry;
+	/* Hole at bytes 153-159. */
+	uint8_t reserved153[7];
 };
-SPDK_STATIC_ASSERT(sizeof(struct spdk_bdev_nvme_opts) == 152, "Incorrect size");
+SPDK_STATIC_ASSERT(sizeof(struct spdk_bdev_nvme_opts) == 160, "Incorrect size");
 
 /**
  * Connect to the NVMe controller and populate namespaces as bdevs.

@@ -17,6 +17,13 @@ to `spdk_bdev_io` and read back with the new `spdk_bdev_io_get_dma_path_id`
 accessor. The id is the value returned by `spdk_dma_path_get_id` for a
 path registered via `spdk_dma_register_path`; 0 means "unspecified".
 
+### bdev_nvme
+
+Added `disable_media_error_retry` to `spdk_bdev_nvme_opts` and the `bdev_nvme_set_options`
+RPC. When it is true, an I/O that fails with a media or data integrity error (SCT 2h) is
+completed to the upper layer on the first failure, which then applies its own retry policy.
+`bdev_retry_count` keeps applying to every other error.
+
 ### dma
 
 Added `spdk_dma_register_path` and `spdk_dma_unregister_path` APIs to

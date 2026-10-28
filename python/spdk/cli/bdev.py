@@ -561,6 +561,10 @@ def add_parser(subparsers):
                    help='The initial size of a rdma completion queue, must be greater than 0.', type=int)
     p.add_argument('--detach-ctrlr-timeout-sec',
                    help='Time to wait until NVMe controller is detached. Default: 10 seconds.', type=int)
+    p.add_argument('--disable-media-error-retry',
+                   help='''Complete I/O that fails with a media or data integrity error without bdev_retry_count
+                   retries, so that the upper layer applies its own retry policy.''', action='store_true',
+                   default=None)
 
     p.set_defaults(func=bdev_nvme_set_options)
 

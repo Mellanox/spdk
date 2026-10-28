@@ -300,6 +300,7 @@ static struct spdk_bdev_nvme_opts g_opts = {
 	.rdma_umr_per_io = false,
 	.enable_flush = false,
 	.detach_ctrlr_timeout_sec = BDEV_NVME_DEFAULT_DETACH_CTRLR_TIMEOUT_SEC,
+	.disable_media_error_retry = false,
 };
 
 #define NVME_HOTPLUG_POLL_PERIOD_MAX			10000000ULL
@@ -1877,6 +1878,10 @@ _bdev_nvme_io_complete_nvme_status(struct nvme_bdev_io *bio,
 
 	if (cpl->status.dnr != 0 || spdk_nvme_cpl_is_aborted_by_request(cpl) ||
 	    (g_opts.bdev_retry_count != -1 && bio->retry_count >= g_opts.bdev_retry_count)) {
+		goto complete;
+	}
+
+	if (g_opts.disable_media_error_retry && cpl->status.sct == SPDK_NVME_SCT_MEDIA_ERROR) {
 		goto complete;
 	}
 
@@ -7343,12 +7348,13 @@ spdk_bdev_nvme_get_opts(struct spdk_bdev_nvme_opts *opts, size_t opts_size)
 	SET_FIELD(enable_flush, false);
 	SET_FIELD(rdma_initial_cq_size, 0);
 	SET_FIELD(detach_ctrlr_timeout_sec, BDEV_NVME_DEFAULT_DETACH_CTRLR_TIMEOUT_SEC);
+	SET_FIELD(disable_media_error_retry, false);
 
 #undef SET_FIELD
 
 	/* Do not remove this statement, you should always update this statement when you adding a new field,
 	 * and do not forget to add the SET_FIELD statement for your added field. */
-	SPDK_STATIC_ASSERT(sizeof(struct spdk_bdev_nvme_opts) == 152, "Incorrect size");
+	SPDK_STATIC_ASSERT(sizeof(struct spdk_bdev_nvme_opts) == 160, "Incorrect size");
 }
 
 static bool bdev_nvme_check_io_error_resiliency_params(int32_t ctrlr_loss_timeout_sec,
@@ -7474,6 +7480,7 @@ spdk_bdev_nvme_set_opts(const struct spdk_bdev_nvme_opts *opts)
 	SET_FIELD(enable_flush, false);
 	SET_FIELD(rdma_initial_cq_size, 0);
 	SET_FIELD(detach_ctrlr_timeout_sec, BDEV_NVME_DEFAULT_DETACH_CTRLR_TIMEOUT_SEC);
+	SET_FIELD(disable_media_error_retry, false);
 
 	g_opts.opts_size = opts->opts_size;
 
@@ -10121,6 +10128,7 @@ bdev_nvme_opts_config_json(struct spdk_json_write_ctx *w)
 	spdk_json_write_named_bool(w, "enable_flush", g_opts.enable_flush);
 	spdk_json_write_named_uint32(w, "rdma_initial_cq_size", g_opts.rdma_initial_cq_size);
 	spdk_json_write_named_uint32(w, "detach_ctrlr_timeout_sec", g_opts.detach_ctrlr_timeout_sec);
+	spdk_json_write_named_bool(w, "disable_media_error_retry", g_opts.disable_media_error_retry);
 
 	spdk_json_write_object_end(w);
 

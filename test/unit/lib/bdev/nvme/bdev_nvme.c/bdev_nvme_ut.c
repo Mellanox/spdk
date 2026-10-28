@@ -5513,6 +5513,63 @@ test_retry_io_count(void)
 	CU_ASSERT(bdev_io->internal.f.in_submit_request == false);
 	CU_ASSERT(bdev_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
 
+	/* If g_opts.disable_media_error_retry is true, an I/O that failed with a
+	 * media error should be completed even though bio->retry_count is less than
+	 * g_opts.bdev_retry_count.
+	 */
+	g_opts.disable_media_error_retry = true;
+
+	bdev_io->internal.f.in_submit_request = true;
+
+	bdev_nvme_submit_request(ch, bdev_io);
+
+	CU_ASSERT(nvme_qpair->qpair->num_outstanding_reqs == 1);
+	CU_ASSERT(bdev_io->internal.f.in_submit_request == true);
+
+	req = ut_get_outstanding_nvme_request(nvme_qpair->qpair, bio);
+	SPDK_CU_ASSERT_FATAL(req != NULL);
+
+	req->cpl.status.sc = SPDK_NVME_SC_WRITE_FAULTS;
+	req->cpl.status.sct = SPDK_NVME_SCT_MEDIA_ERROR;
+	bio->retry_count = 0;
+
+	poll_thread_times(0, 1);
+
+	CU_ASSERT(nvme_qpair->qpair->num_outstanding_reqs == 0);
+	CU_ASSERT(bdev_io->internal.f.in_submit_request == false);
+	CU_ASSERT(bdev_io->internal.status == SPDK_BDEV_IO_STATUS_NVME_ERROR);
+	CU_ASSERT(bdev_io->internal.error.nvme.sct == SPDK_NVME_SCT_MEDIA_ERROR);
+	CU_ASSERT(bdev_io->internal.error.nvme.sc == SPDK_NVME_SC_WRITE_FAULTS);
+
+	/* The option should keep retrying an I/O that failed with any other error. */
+	bdev_io->internal.f.in_submit_request = true;
+
+	bdev_nvme_submit_request(ch, bdev_io);
+
+	CU_ASSERT(nvme_qpair->qpair->num_outstanding_reqs == 1);
+	CU_ASSERT(bdev_io->internal.f.in_submit_request == true);
+
+	req = ut_get_outstanding_nvme_request(nvme_qpair->qpair, bio);
+	SPDK_CU_ASSERT_FATAL(req != NULL);
+
+	req->cpl.status.sc = SPDK_NVME_SC_NAMESPACE_NOT_READY;
+	req->cpl.status.sct = SPDK_NVME_SCT_GENERIC;
+	bio->retry_count = 0;
+
+	poll_thread_times(0, 1);
+
+	CU_ASSERT(nvme_qpair->qpair->num_outstanding_reqs == 0);
+	CU_ASSERT(bdev_io->internal.f.in_submit_request == true);
+	CU_ASSERT(bdev_io == spdk_bdev_io_from_ctx(TAILQ_FIRST(&nbdev_ch->retry_io_list)));
+
+	poll_threads();
+
+	CU_ASSERT(nvme_qpair->qpair->num_outstanding_reqs == 0);
+	CU_ASSERT(bdev_io->internal.f.in_submit_request == false);
+	CU_ASSERT(bdev_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+
+	g_opts.disable_media_error_retry = false;
+
 	free(bdev_io);
 
 	spdk_put_io_channel(ch);
