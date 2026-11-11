@@ -1272,6 +1272,62 @@ int spdk_nvmf_subsystem_set_mn(struct spdk_nvmf_subsystem *subsystem, const char
 int spdk_nvmf_subsystem_set_command_sets(struct spdk_nvmf_subsystem *subsystem, uint64_t csm);
 
 /**
+ * Callback invoked when a controller of a subsystem is being destroyed.
+ *
+ * Called on the subsystem's thread once every qpair of the controller is gone and
+ * none of its requests are outstanding.  The controller is still valid for the
+ * duration of the call, so \ref spdk_nvmf_ctrlr_get_ctx may be used to retrieve and
+ * release whatever was attached with \ref spdk_nvmf_ctrlr_set_ctx.  The callback
+ * must not block.
+ *
+ * \param ctrlr Controller being destroyed.
+ * \param cb_arg Argument passed to \ref spdk_nvmf_subsystem_set_ctrlr_destroy_cb.
+ */
+typedef void (*spdk_nvmf_ctrlr_destroy_cb)(struct spdk_nvmf_ctrlr *ctrlr, void *cb_arg);
+
+/**
+ * Set the callback invoked when a controller of the subsystem is destroyed.
+ *
+ * May only be performed on subsystems in the INACTIVE state.  Passing a NULL
+ * callback clears it.
+ *
+ * \param subsystem Subsystem.
+ * \param cb_fn Callback invoked for every controller of the subsystem.
+ * \param cb_arg Argument passed to the callback.
+ *
+ * \return 0 on success, negative errno on failure.
+ */
+int spdk_nvmf_subsystem_set_ctrlr_destroy_cb(struct spdk_nvmf_subsystem *subsystem,
+		spdk_nvmf_ctrlr_destroy_cb cb_fn, void *cb_arg);
+
+/**
+ * Attach a user context to a controller.
+ *
+ * The context is not interpreted by the library, and the library does not free it: the
+ * owner must release it from the callback registered with
+ * \ref spdk_nvmf_subsystem_set_ctrlr_destroy_cb.  It must only be set while the controller is
+ * known to be alive, e.g. while handling a request of one of its queue pairs, as a set that
+ * races with or follows the callback leaks the context.  Threads reading the context with
+ * \ref spdk_nvmf_ctrlr_get_ctx may run concurrently with the set, so a context that has been
+ * published must not be replaced while it can still be in use.
+ *
+ * \param ctrlr Controller.
+ * \param ctx User context.
+ */
+void spdk_nvmf_ctrlr_set_ctx(struct spdk_nvmf_ctrlr *ctrlr, void *ctx);
+
+/**
+ * Get the user context attached to a controller.
+ *
+ * May be called from any thread.
+ *
+ * \param ctrlr Controller.
+ *
+ * \return The context set with \ref spdk_nvmf_ctrlr_set_ctx, or NULL if none was set.
+ */
+void *spdk_nvmf_ctrlr_get_ctx(struct spdk_nvmf_ctrlr *ctrlr);
+
+/**
  * Get the NQN of the specified subsystem.
  *
  * \param subsystem Subsystem to query.

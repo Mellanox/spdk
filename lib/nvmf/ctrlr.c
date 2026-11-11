@@ -676,9 +676,27 @@ _nvmf_ctrlr_destruct(void *ctx)
 void
 nvmf_ctrlr_destruct(struct spdk_nvmf_ctrlr *ctrlr)
 {
-	nvmf_subsystem_remove_ctrlr(ctrlr->subsys, ctrlr);
+	struct spdk_nvmf_subsystem *subsystem = ctrlr->subsys;
+
+	if (subsystem->ctrlr_destroy_cb != NULL) {
+		subsystem->ctrlr_destroy_cb(ctrlr, subsystem->ctrlr_destroy_cb_arg);
+	}
+
+	nvmf_subsystem_remove_ctrlr(subsystem, ctrlr);
 
 	spdk_thread_send_msg(ctrlr->thread, _nvmf_ctrlr_destruct, ctrlr);
+}
+
+void
+spdk_nvmf_ctrlr_set_ctx(struct spdk_nvmf_ctrlr *ctrlr, void *ctx)
+{
+	__atomic_store_n(&ctrlr->user_ctx, ctx, __ATOMIC_RELEASE);
+}
+
+void *
+spdk_nvmf_ctrlr_get_ctx(struct spdk_nvmf_ctrlr *ctrlr)
+{
+	return __atomic_load_n(&ctrlr->user_ctx, __ATOMIC_ACQUIRE);
 }
 
 static void
@@ -2228,7 +2246,7 @@ nvmf_ctrlr_set_features_number_of_queues(struct spdk_nvmf_request *req)
 	return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
 }
 
-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 4936,
+SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 4944,
 		   "Please check migration fields that need to be added or not");
 
 static void

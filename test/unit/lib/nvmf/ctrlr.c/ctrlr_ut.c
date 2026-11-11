@@ -2898,6 +2898,16 @@ test_rae(void)
 }
 
 static void
+ctrlr_destroy_cb(struct spdk_nvmf_ctrlr *ctrlr, void *cb_arg)
+{
+	int *count = cb_arg;
+
+	/* The context must still be reachable while the callback runs. */
+	CU_ASSERT(spdk_nvmf_ctrlr_get_ctx(ctrlr) == count);
+	(*count)++;
+}
+
+static void
 test_nvmf_ctrlr_create_destruct(void)
 {
 	struct spdk_nvmf_fabric_connect_data connect_data = {};
@@ -2913,6 +2923,7 @@ test_nvmf_ctrlr_create_destruct(void)
 	struct spdk_nvmf_tgt tgt = {};
 	union nvmf_h2c_msg cmd = {};
 	union nvmf_c2h_msg rsp = {};
+	int destroy_cb_count = 0;
 	const uint8_t hostid[16] = {
 		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
 		0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F
@@ -3001,9 +3012,17 @@ test_nvmf_ctrlr_create_destruct(void)
 	CU_ASSERT(ctrlr->vcprop.csts.bits.rdy == 0);
 	CU_ASSERT(ctrlr->dif_insert_or_strip == true);
 
+	CU_ASSERT(spdk_nvmf_ctrlr_get_ctx(ctrlr) == NULL);
+	spdk_nvmf_ctrlr_set_ctx(ctrlr, &destroy_cb_count);
+	CU_ASSERT(spdk_nvmf_ctrlr_get_ctx(ctrlr) == &destroy_cb_count);
+	subsystem.ctrlr_destroy_cb = ctrlr_destroy_cb;
+	subsystem.ctrlr_destroy_cb_arg = &destroy_cb_count;
+
 	ctrlr->in_destruct = true;
 	nvmf_ctrlr_destruct(ctrlr);
 	poll_threads();
+	CU_ASSERT(destroy_cb_count == 1);
+	subsystem.ctrlr_destroy_cb = NULL;
 	CU_ASSERT(TAILQ_EMPTY(&subsystem.ctrlrs));
 	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
 

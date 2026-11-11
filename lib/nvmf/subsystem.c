@@ -2702,6 +2702,19 @@ spdk_nvmf_subsystem_set_command_sets(struct spdk_nvmf_subsystem *subsystem, uint
 	return 0;
 }
 
+int
+spdk_nvmf_subsystem_set_ctrlr_destroy_cb(struct spdk_nvmf_subsystem *subsystem,
+		spdk_nvmf_ctrlr_destroy_cb cb_fn, void *cb_arg)
+{
+	if (subsystem->state != SPDK_NVMF_SUBSYSTEM_INACTIVE) {
+		return -EAGAIN;
+	}
+
+	subsystem->ctrlr_destroy_cb = cb_fn;
+	subsystem->ctrlr_destroy_cb_arg = cb_arg;
+	return 0;
+}
+
 const char *
 spdk_nvmf_subsystem_get_nqn(const struct spdk_nvmf_subsystem *subsystem)
 {

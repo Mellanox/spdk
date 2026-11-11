@@ -2017,6 +2017,49 @@ test_nvmf_subsystem_add_ctrlr(void)
 }
 
 static void
+test_ctrlr_destroy_cb(struct spdk_nvmf_ctrlr *ctrlr, void *cb_arg)
+{
+}
+
+static void
+test_nvmf_subsystem_set_ctrlr_destroy_cb(void)
+{
+	int rc, arg;
+	struct spdk_nvmf_tgt tgt = {};
+	char nqn[256] = "nqn.2016-06.io.spdk:subsystem1";
+	struct spdk_nvmf_subsystem *subsystem = NULL;
+
+	tgt.max_subsystems = 1024;
+	tgt.subsystem_ids = spdk_bit_array_create(tgt.max_subsystems);
+	RB_INIT(&tgt.subsystems);
+
+	subsystem = spdk_nvmf_subsystem_create(&tgt, nqn, SPDK_NVMF_SUBTYPE_NVME, 0);
+	SPDK_CU_ASSERT_FATAL(subsystem != NULL);
+	CU_ASSERT(subsystem->ctrlr_destroy_cb == NULL);
+
+	rc = spdk_nvmf_subsystem_set_ctrlr_destroy_cb(subsystem, test_ctrlr_destroy_cb, &arg);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(subsystem->ctrlr_destroy_cb == test_ctrlr_destroy_cb);
+	CU_ASSERT(subsystem->ctrlr_destroy_cb_arg == &arg);
+
+	/* Only allowed while the subsystem is inactive. */
+	subsystem->state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
+	rc = spdk_nvmf_subsystem_set_ctrlr_destroy_cb(subsystem, NULL, NULL);
+	CU_ASSERT(rc == -EAGAIN);
+	CU_ASSERT(subsystem->ctrlr_destroy_cb == test_ctrlr_destroy_cb);
+	subsystem->state = SPDK_NVMF_SUBSYSTEM_INACTIVE;
+
+	rc = spdk_nvmf_subsystem_set_ctrlr_destroy_cb(subsystem, NULL, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(subsystem->ctrlr_destroy_cb == NULL);
+	CU_ASSERT(subsystem->ctrlr_destroy_cb_arg == NULL);
+
+	rc = spdk_nvmf_subsystem_destroy(subsystem, test_nvmf_subsystem_destroy_cb, NULL);
+	CU_ASSERT(rc == 0);
+	spdk_bit_array_free(&tgt.subsystem_ids);
+}
+
+static void
 _add_transport_cb(void *arg, int status)
 {
 	CU_ASSERT(status == 0);
@@ -2636,6 +2679,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_spdk_nvmf_ns_event);
 	CU_ADD_TEST(suite, test_nvmf_ns_reservation_add_remove_registrant);
 	CU_ADD_TEST(suite, test_nvmf_subsystem_add_ctrlr);
+	CU_ADD_TEST(suite, test_nvmf_subsystem_set_ctrlr_destroy_cb);
 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_add_host);
 	CU_ADD_TEST(suite, test_nvmf_ns_reservation_report);
 	CU_ADD_TEST(suite, test_nvmf_nqn_is_valid);

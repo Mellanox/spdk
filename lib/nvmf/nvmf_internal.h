@@ -295,6 +295,9 @@ struct spdk_nvmf_ctrlr {
 	/* LBA Format Extension Enabled (LBAFEE) */
 	bool				lbafee_enabled;
 
+	/* Opaque context owned by the user of the library */
+	void				*user_ctx;
+
 	TAILQ_ENTRY(spdk_nvmf_ctrlr)	link;
 };
 
@@ -343,6 +346,10 @@ struct spdk_nvmf_subsystem {
 
 	/* Command Set mask */
 	uint64_t					command_sets;
+
+	/* Invoked on the subsystem thread when a controller is destroyed */
+	spdk_nvmf_ctrlr_destroy_cb			ctrlr_destroy_cb;
+	void						*ctrlr_destroy_cb_arg;
 
 	/* Zoned storage related fields */
 	uint64_t					max_zone_append_size_kib;

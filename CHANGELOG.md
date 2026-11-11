@@ -49,6 +49,10 @@ Add NSSR support (NVMe Subsytem Reset) to NVMe-oF target. Once NSSR is issued - 
 underlying namespaces (bdevs). Currenly only bdevs with PCIe transport would handle NSSR.
 See the NVMe Subsystem Reset (NSSR) section of nvmf.md for more information.
 
+Added `spdk_nvmf_ctrlr_set_ctx` and `spdk_nvmf_ctrlr_get_ctx` to attach an opaque context to a
+controller, and `spdk_nvmf_subsystem_set_ctrlr_destroy_cb` to be notified, on the subsystem thread,
+when one of the subsystem's controllers is destroyed so that the context can be released.
+
 ## v25.05
 
 ### accel_mlx5
