@@ -1110,7 +1110,7 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 {
 	struct global_token_bucket *global_bucket = local_bucket->global_bucket;
 	int64_t shortfall;
-	uint64_t claimed, actual_withdrawn;
+	uint64_t to_claim, claimed, actual_withdrawn;
 
 	if (global_bucket->avg_rate == UINT64_MAX) {
 		/* The bucket is disabled */
@@ -1123,20 +1123,25 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 		return true;
 	}
 
-	/* Move from 'guaranteed' mailbox to 'tokens' wallet. */
-	claimed = atomic_sub_floor(&local_bucket->refill_grant, local_bucket->withdraw_batch_size);
+	/* Move from 'guaranteed' mailbox to 'tokens' wallet. The grant is this core's,
+	 * so claim at least the shortfall. When a refill went to the grant, the global
+	 * bucket can be empty, and an I/O short of a shrunk batch would wait for the
+	 * next refill while its grant is returned and clamped.
+	 */
+	to_claim = spdk_max(local_bucket->withdraw_batch_size, tokens_needed - local_bucket->tokens);
+	claimed = atomic_sub_floor(&local_bucket->refill_grant, to_claim);
 	if (claimed > 0) {
 		/* Transfer tokens. */
 		local_bucket->tokens += claimed;
 
-		if (claimed == local_bucket->withdraw_batch_size) {
+		if (claimed == to_claim) {
 			/* Full claim: Apply Additive Increase. */
 			local_token_bucket_increase_batch(local_bucket);
+		}
 
-			if (local_bucket->tokens >= tokens_needed) {
-				local_bucket->tokens -= tokens_needed;
-				return true;
-			}
+		if (local_bucket->tokens >= tokens_needed) {
+			local_bucket->tokens -= tokens_needed;
+			return true;
 		}
 	}
 

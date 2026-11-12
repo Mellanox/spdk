@@ -321,18 +321,30 @@ set_limit_done(void *cb_arg, int status)
  * substituted by bdev_burst_qos_set_limit_json().
  */
 static int
-ut_set_limit(struct spdk_bdev_qos *qos, struct bdev_burst_qos_limit_opts *opts)
+ut_set_limit_opts(struct spdk_bdev_qos *qos, struct bdev_burst_qos_limit_opts *opts)
 {
 	int rc = -1;
-
-	opts->per_core_guaranteed_refill = BDEV_BURST_QOS_LIMIT_DEFAULT;
-	opts->max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT;
-	opts->additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT;
 
 	bdev_burst_qos_set_limit_json(qos, opts, set_limit_done, &rc);
 	poll_threads();
 
 	return rc;
+}
+
+static int
+ut_set_limit(struct spdk_bdev_qos *qos, struct bdev_burst_qos_limit_opts *opts)
+{
+	opts->per_core_guaranteed_refill = BDEV_BURST_QOS_LIMIT_DEFAULT;
+	opts->max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT;
+	opts->additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT;
+
+	return ut_set_limit_opts(qos, opts);
+}
+
+static uint64_t
+ut_or_default(uint64_t value)
+{
+	return value != 0 ? value : BDEV_BURST_QOS_LIMIT_DEFAULT;
 }
 
 /* Advance simulated time by a whole number of manager ticks and let the
@@ -1364,8 +1376,21 @@ struct ut_load_ch {
 };
 
 struct ut_load_params {
+	enum bdev_qos_metric	qos_metric;
+	enum bdev_qos_mode	qos_mode;
 	uint64_t	avg_rate;
+	/* 0 leaves the per metric defaults. */
+	uint64_t	per_core_guaranteed_refill;
+	uint64_t	max_withdraw_batch_size;
+	uint64_t	additive_increase_step;
+	/* A second, rw_iops limit is set when iops_avg_rate is not 0. */
+	uint64_t	iops_avg_rate;
+	uint64_t	iops_refill_period_us;
+	uint64_t	iops_per_core_guaranteed_refill;
+	uint64_t	io_num_blocks;
 	uint32_t	qd[UT_NUM_THREADS];
+	/* Open a channel only on the threads that submit I/O. */
+	bool		loaded_channels_only;
 	uint64_t	rtt_us;
 	uint64_t	warmup_periods;
 	uint64_t	measure_periods;
@@ -1378,6 +1403,7 @@ struct ut_load_params {
 
 static struct {
 	struct spdk_bdev	bdev;
+	uint64_t		io_num_blocks;
 	uint64_t		rtt_us;
 	bool			measuring;
 	uint64_t		passed;
@@ -1405,7 +1431,8 @@ ut_load_io_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 static void
 ut_load_submit(struct ut_load_io *io)
 {
-	bdev_io_init(&io->bdev_io, &g_load.bdev, SPDK_BDEV_IO_TYPE_READ, 1, io, ut_load_io_done);
+	bdev_io_init(&io->bdev_io, &g_load.bdev, SPDK_BDEV_IO_TYPE_READ, g_load.io_num_blocks, io,
+		     ut_load_io_done);
 	bdev_qos_channel_impl_queue_io(io->ch->impl, &io->bdev_io);
 }
 
@@ -1459,10 +1486,16 @@ ut_load_run(const struct ut_load_params *params)
 	struct global_token_bucket *global_bucket;
 	struct spdk_bdev_qos_channel *qos_ch;
 	struct bdev_burst_qos_limit_opts opts = {
-		.qos_metric = BDEV_QOS_RW_IOPS,
+		.qos_metric = params->qos_metric,
 		.avg_rate = params->avg_rate,
-		.qos_mode = BDEV_QOS_MODE_STRICT,
+		.qos_mode = params->qos_mode,
 		.refill_period_us = params->refill_period_us,
+	};
+	struct bdev_burst_qos_limit_opts iops_opts = {
+		.qos_metric = BDEV_QOS_RW_IOPS,
+		.avg_rate = params->iops_avg_rate,
+		.qos_mode = BDEV_QOS_MODE_STRICT,
+		.refill_period_us = params->iops_refill_period_us,
 	};
 	uint64_t period_us, start_tsc, end_tsc, now, elapsed;
 	struct ut_load_ch *ch;
@@ -1475,6 +1508,7 @@ ut_load_run(const struct ut_load_params *params)
 
 	memset(&g_load, 0, sizeof(g_load));
 	g_load.bdev.blocklen = 4096;
+	g_load.io_num_blocks = params->io_num_blocks;
 	g_load.rtt_us = params->rtt_us;
 
 	set_thread(0);
@@ -1484,10 +1518,21 @@ ut_load_run(const struct ut_load_params *params)
 	qos_impl = bdev_burst_qos_find_impl(qos);
 	SPDK_CU_ASSERT_FATAL(qos_impl != NULL);
 
-	rc = ut_set_limit(qos, &opts);
+	if (params->iops_avg_rate != 0) {
+		iops_opts.per_core_guaranteed_refill = ut_or_default(params->iops_per_core_guaranteed_refill);
+		iops_opts.max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT;
+		iops_opts.additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT;
+		rc = ut_set_limit_opts(qos, &iops_opts);
+		SPDK_CU_ASSERT_FATAL(rc == 0);
+	}
+
+	opts.per_core_guaranteed_refill = ut_or_default(params->per_core_guaranteed_refill);
+	opts.max_withdraw_batch_size = ut_or_default(params->max_withdraw_batch_size);
+	opts.additive_increase_step = ut_or_default(params->additive_increase_step);
+	rc = ut_set_limit_opts(qos, &opts);
 	SPDK_CU_ASSERT_FATAL(rc == 0);
 
-	global_bucket = bdev_burst_qos_find_global_bucket(qos_impl, BDEV_QOS_RW_IOPS);
+	global_bucket = bdev_burst_qos_find_global_bucket(qos_impl, params->qos_metric);
 	SPDK_CU_ASSERT_FATAL(global_bucket != NULL);
 	period_us = global_bucket->refill_period_ticks * UT_TICK_US;
 	g_load.period_us = period_us;
@@ -1495,6 +1540,9 @@ ut_load_run(const struct ut_load_params *params)
 	for (i = 0; i < UT_NUM_THREADS; i++) {
 		ch = &g_load.ch[i];
 		TAILQ_INIT(&ch->in_device);
+		if (params->loaded_channels_only && params->qd[i] == 0) {
+			continue;
+		}
 
 		set_thread(i);
 		ch->io_ch = spdk_get_io_channel(qos);
@@ -1533,6 +1581,9 @@ ut_load_run(const struct ut_load_params *params)
 	g_load.measuring = false;
 
 	for (i = 0; i < UT_NUM_THREADS; i++) {
+		if (g_load.ch[i].io_ch == NULL) {
+			continue;
+		}
 		set_thread(i);
 		bdev_burst_qos_channel_abort_all_queued_io(g_load.ch[i].impl, NULL);
 		spdk_put_io_channel(g_load.ch[i].io_ch);
@@ -1566,7 +1617,10 @@ static void
 ut_load_params_init(struct ut_load_params *params)
 {
 	memset(params, 0, sizeof(*params));
+	params->qos_metric = BDEV_QOS_RW_IOPS;
+	params->qos_mode = BDEV_QOS_MODE_STRICT;
 	params->avg_rate = 71000;
+	params->io_num_blocks = 1;
 	params->rtt_us = 100;
 	params->warmup_periods = 10;
 	params->measure_periods = 200;
@@ -1660,6 +1714,49 @@ burst_qos_load_longer_refill_period(void)
 	CU_ASSERT(rate >= params.avg_rate * 99 / 100);
 }
 
+/*
+ * 128 KiB I/Os against a strict byte limit with a guarantee of one I/O, and a
+ * device that can pass about 16% above the limit. When I/O is queued at a
+ * refill, the whole share goes to the grant of the core and none to the global
+ * bucket. A batch halved by a failed withdrawal used to claim only half an I/O
+ * from the grant and leave the rest to the empty global bucket. The I/O then
+ * waited for the next refill while its grant was returned and clamped, which
+ * cost about 17% of the rate with the load on one core.
+ */
+static void
+burst_qos_load_large_io(void)
+{
+	struct ut_load_params params;
+	uint32_t num_ch[] = {16, 4, 1};
+	uint64_t rate, cap;
+	uint32_t i, j;
+
+	for (i = 0; i < SPDK_COUNTOF(num_ch); i++) {
+		for (j = 0; j < 2; j++) {
+			ut_load_params_init(&params);
+			params.qos_metric = BDEV_QOS_RW_BPS;
+			params.avg_rate = 1077;
+			params.per_core_guaranteed_refill = 131072;
+			params.max_withdraw_batch_size = 131072;
+			params.additive_increase_step = 131072;
+			params.iops_avg_rate = 203000;
+			params.iops_refill_period_us = 20000;
+			params.iops_per_core_guaranteed_refill = 64;
+			params.io_num_blocks = 32;
+			params.rtt_us = 1600;
+			params.measure_periods = 100;
+			ut_load_set_qd(&params, num_ch[i], 16 / num_ch[i]);
+			params.loaded_channels_only = j == 1;
+
+			/* A core may hold a guarantee when the measurement starts. */
+			cap = (params.avg_rate * 1024 * 1024 + num_ch[i] * 131072) / 131072;
+			rate = ut_load_run(&params);
+			CU_ASSERT(rate <= cap);
+			CU_ASSERT(rate >= params.avg_rate * 1024 * 1024 / 131072 * 99 / 100);
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1681,6 +1778,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, burst_qos_load_uneven);
 	CU_ADD_TEST(suite, burst_qos_load_app_thread_stall);
 	CU_ADD_TEST(suite, burst_qos_load_longer_refill_period);
+	CU_ADD_TEST(suite, burst_qos_load_large_io);
 
 	allocate_cores(UT_NUM_CORES);
 	allocate_threads(UT_NUM_THREADS);
