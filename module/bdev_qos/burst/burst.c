@@ -126,6 +126,19 @@ struct global_token_bucket {
 	 */
 	uint64_t transfer_per_refill;
 
+	/* Income of periods missed by late refills that the steady bucket may
+	 * still hold above its capacity. Used only while
+	 * global_token_bucket_has_late_allowance() is true. Read and written only
+	 * by the refill poller.
+	 */
+	uint64_t late_allowance;
+
+	/* Steady token count established by the last refill. An on-time refill
+	 * does not raise the bucket above this or the capacity, except for a
+	 * grant a local bucket returns. Read and written only by the refill poller.
+	 */
+	uint64_t steady_level;
+
 	/* The metric this token bucket applies to. */
 	enum bdev_qos_metric metric;
 
@@ -191,6 +204,11 @@ struct local_token_bucket {
 
 	/* List to queue the I/Os blocked to this bucket. */
 	bdev_io_tailq_t queued_io;
+
+	/* Whether queued_io is not empty. Written by the owning I/O thread after
+	 * every change to queued_io, so that the refill poller can read it.
+	 */
+	bool has_queued_io;
 
 	/* Function to attempt consuming tokens for the I/O. */
 	bool (*consume)(struct local_token_bucket *local_bucket, struct spdk_bdev_io *bdev_io);
@@ -356,10 +374,11 @@ bdev_qos_metric_is_iops(enum bdev_qos_metric metric)
 
 /*
  * Add to_add to *value and saturate at cap. The return value is the part of
- * the sum that did not fit.
+ * the sum that did not fit. When pushed_out is not NULL, it is set to the
+ * part of the previous value that the cap pushed out.
  */
 static inline uint64_t
-atomic_add_capped(uint64_t *value, uint64_t to_add, uint64_t cap)
+_atomic_add_capped(uint64_t *value, uint64_t to_add, uint64_t cap, uint64_t *pushed_out)
 {
 	uint64_t current, new, potential, overflow;
 	bool wrapped;
@@ -380,10 +399,19 @@ atomic_add_capped(uint64_t *value, uint64_t to_add, uint64_t cap)
 		}
 		if (__atomic_compare_exchange_n(value, &current, new, false,
 						__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			if (pushed_out != NULL) {
+				*pushed_out = current > cap ? current - cap : 0;
+			}
 			return overflow;
 		}
 		spdk_pause();
 	}
+}
+
+static inline uint64_t
+atomic_add_capped(uint64_t *value, uint64_t to_add, uint64_t cap)
+{
+	return _atomic_add_capped(value, to_add, cap, NULL);
 }
 
 static inline uint64_t
@@ -558,20 +586,69 @@ global_token_bucket_has_late_allowance(struct global_token_bucket *global_bucket
 	       global_bucket->mode != BDEV_QOS_MODE_BURST_READY;
 }
 
+/*
+ * After a stall, only the I/O the host queued is waiting, and the rest of the
+ * missed income can be spent only as fast as the device runs above the limit,
+ * which takes many periods. So the allowance shrinks by half a period of income
+ * per refill, and the missed income stays available for twice as long as it was
+ * missed.
+ * Only a late refill that finds I/O throttled adds to the allowance. Without
+ * it, the device lost nothing to the stall, and the missed income would only
+ * become a burst once I/O starts.
+ */
+static inline void
+global_token_bucket_update_late_allowance(struct global_token_bucket *global_bucket,
+		uint64_t num_refills, bool throttled)
+{
+	uint64_t income = global_bucket->income_per_refill;
+	uint64_t decay, missed;
+
+	decay = spdk_divide_round_up(income, 2) * num_refills;
+	if (global_bucket->late_allowance > decay) {
+		global_bucket->late_allowance -= decay;
+	} else {
+		global_bucket->late_allowance = 0;
+	}
+
+	if (!throttled) {
+		return;
+	}
+
+	/* At most one second of income, so a long stall cannot become a long burst.
+	 * missed is compared with the refills per second, because missed * income
+	 * may overflow after a long stall.
+	 */
+	missed = num_refills - 1;
+	if (missed > global_bucket->avg_rate / income) {
+		global_bucket->late_allowance = global_bucket->avg_rate;
+	} else {
+		global_bucket->late_allowance = spdk_min(global_bucket->late_allowance + missed * income,
+						global_bucket->avg_rate);
+	}
+}
+
 static inline void
 _global_token_bucket_refill(struct global_token_bucket *global_bucket,
-			    uint64_t tokens_to_refill, uint64_t income)
+			    uint64_t tokens_to_refill, uint64_t num_refills,
+			    uint64_t grant_returned)
 {
 	struct token_bucket *steady_bucket = &global_bucket->steady_bucket;
 	struct token_bucket *burst_bucket = &global_bucket->burst_bucket;
 	uint64_t cap, overflow, tokens_to_transfer, transfer;
 
-	/* The whole income of a late refill is held until the next refill clamps
-	 * it back to the capacity.
-	 */
 	cap = steady_bucket->capacity;
 	if (global_token_bucket_has_late_allowance(global_bucket)) {
-		cap = spdk_max(cap, income);
+		uint64_t floor;
+
+		cap += global_bucket->late_allowance;
+
+		/* An idle device must not fill the allowance back up with on-time
+		 * income. A returned grant was counted in the level, so it can come back.
+		 */
+		if (num_refills == 1) {
+			floor = spdk_max(global_bucket->steady_level, steady_bucket->capacity);
+			cap = spdk_min(cap, floor + grant_returned);
+		}
 	}
 
 	/* Add income to steady bucket first. */
@@ -595,10 +672,46 @@ _global_token_bucket_refill(struct global_token_bucket *global_bucket,
 			burst_bucket->tokens -= transfer;
 		}
 	}
+
+	if (global_token_bucket_has_late_allowance(global_bucket)) {
+		global_bucket->steady_level = __atomic_load_n(&steady_bucket->tokens,
+					      __ATOMIC_RELAXED);
+	}
 }
 
 static uint64_t local_token_bucket_refill(struct local_token_bucket *local_bucket,
-		uint64_t tokens_to_refill);
+		uint64_t tokens_to_refill, uint64_t *grant_returned);
+
+/* For threads other than the owning I/O thread, which must not touch queued_io. */
+static inline bool
+local_token_bucket_has_queued_io(struct local_token_bucket *local_bucket)
+{
+	return __atomic_load_n(&local_bucket->has_queued_io, __ATOMIC_RELAXED);
+}
+
+/*
+ * An I/O queued in the bucket of one metric does not reach the buckets of the
+ * later metrics, so the whole channel counts as throttled. The queues of the
+ * channel are not locked, so the answer can be stale by an I/O that is being
+ * queued or retried.
+ */
+static bool
+local_token_bucket_channel_has_queued_io(struct local_token_bucket *local_bucket)
+{
+	struct local_token_bucket *first = local_bucket - local_bucket->global_bucket->metric;
+	struct bdev_burst_qos_channel *bqos_ch;
+	int i;
+
+	bqos_ch = SPDK_CONTAINEROF(first, struct bdev_burst_qos_channel, local_buckets[0]);
+
+	for (i = 0; i < BDEV_QOS_NUM_METRICS; i++) {
+		if (local_token_bucket_has_queued_io(&bqos_ch->local_buckets[i])) {
+			return true;
+		}
+	}
+
+	return false;
+}
 
 /*
  * To ensure the average rate is maintained accurately even if the periodic timer is
@@ -612,8 +725,9 @@ static inline void
 global_token_bucket_refill(struct global_token_bucket *global_bucket)
 {
 	uint64_t elapsed_ticks, num_refills;
-	uint64_t tokens_to_refill, fair_share, to_global;
+	uint64_t tokens_to_refill, fair_share, to_global, grant_returned;
 	struct local_token_bucket *local_bucket;
+	bool has_late_allowance, throttled;
 
 	assert(spdk_thread_is_app_thread(NULL));
 
@@ -636,6 +750,9 @@ global_token_bucket_refill(struct global_token_bucket *global_bucket)
 
 	tokens_to_refill = global_bucket->income_per_refill * num_refills;
 
+	has_late_allowance = global_token_bucket_has_late_allowance(global_bucket);
+	throttled = false;
+	grant_returned = 0;
 	spdk_spin_lock(&global_bucket->spinlock);
 	if (global_bucket->num_local_buckets == 0) {
 		to_global = tokens_to_refill;
@@ -644,10 +761,21 @@ global_token_bucket_refill(struct global_token_bucket *global_bucket)
 		to_global = tokens_to_refill % global_bucket->num_local_buckets;
 
 		TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
-			to_global += local_token_bucket_refill(local_bucket, fair_share);
+			/* No refill ran during the stall, so I/O throttled then is
+			 * still queued.
+			 */
+			if (has_late_allowance && num_refills > 1 && !throttled) {
+				throttled = local_token_bucket_channel_has_queued_io(local_bucket);
+			}
+			to_global += local_token_bucket_refill(local_bucket, fair_share,
+							       &grant_returned);
 		}
 	}
 	spdk_spin_unlock(&global_bucket->spinlock);
+
+	if (has_late_allowance) {
+		global_token_bucket_update_late_allowance(global_bucket, num_refills, throttled);
+	}
 
 	if (to_global > 0 || global_bucket->burst_bucket.tokens > 0 ||
 	    global_token_bucket_has_late_allowance(global_bucket)) {
@@ -657,7 +785,8 @@ global_token_bucket_refill(struct global_token_bucket *global_bucket)
 		 * enters with nothing to add so a steady bucket left above its
 		 * capacity is clamped here.
 		 */
-		_global_token_bucket_refill(global_bucket, to_global, tokens_to_refill);
+		_global_token_bucket_refill(global_bucket, to_global, num_refills,
+					    grant_returned);
 	}
 }
 
@@ -678,6 +807,8 @@ global_token_bucket_reset(struct global_token_bucket *global_bucket)
 	global_bucket->last_refill_ticks = 0;
 	global_bucket->income_per_refill = 0;
 	global_bucket->transfer_per_refill = 0;
+	global_bucket->late_allowance = 0;
+	global_bucket->steady_level = 0;
 	global_bucket->refill_period_ticks = 0;
 	global_bucket->max_burst_time_in_sec = 0;
 	global_bucket->per_core_guaranteed_refill = 0;
@@ -814,29 +945,6 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 		SPDK_WARNLOG("Round up it to %" PRIu64 "\n", avg_rate);
 	}
 
-	/* Compare with the rounded avg_rate, which is the rate the bucket stores. */
-	if (qos_mode == BDEV_QOS_MODE_EARNED_BURST &&
-	    max_burst_rate != 0 && max_burst_rate < avg_rate) {
-		SPDK_ERRLOG("max_burst_rate %" PRIu64 " is below avg_rate %" PRIu64 ".\n",
-			    max_burst_rate, avg_rate);
-		return -EINVAL;
-	}
-
-	/* Keep every rejection above this line, so that a rejected limit leaves
-	 * the current one unchanged.
-	 */
-	global_bucket->mode = qos_mode;
-
-	global_bucket->last_refill_ticks = g_qos_mgr.ticks;
-
-	ticks_per_sec = SPDK_SEC_TO_USEC / g_qos_opts.tick_period_us;
-
-	global_bucket->avg_rate = avg_rate;
-
-	global_bucket->per_core_guaranteed_refill = per_core_guaranteed_refill;
-	global_bucket->max_withdraw_batch_size = max_withdraw_batch_size;
-	global_bucket->additive_increase_step = additive_increase_step;
-
 	/* Sanitize user input. */
 	if (refill_period_us == 0) {
 		refill_period_us = g_qos_opts.tick_period_us;
@@ -851,6 +959,42 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 	 * untruncated frequency, and the enforced rate then exceeds avg_rate.
 	 */
 	requested_period_ticks = refill_period_us / g_qos_opts.tick_period_us;
+
+	/* The refill period only grows from the requested one, so this keeps the
+	 * income of every refill at least one token. Without it, the bucket lets
+	 * no I/O through, and the late allowance divides by the income.
+	 */
+	ticks_per_sec = SPDK_SEC_TO_USEC / g_qos_opts.tick_period_us;
+	min_period_ticks = spdk_divide_round_up(ticks_per_sec, avg_rate);
+	if (requested_period_ticks < min_period_ticks) {
+		SPDK_ERRLOG("refill_period_us %" PRIu64 " gives no token per refill at avg_rate %"
+			    PRIu64 ", and must be at least %" PRIu64 ".\n",
+			    refill_period_us, avg_rate, min_period_ticks * g_qos_opts.tick_period_us);
+		return -EINVAL;
+	}
+
+	/* Compare with the rounded avg_rate, which is the rate the bucket stores. */
+	if (qos_mode == BDEV_QOS_MODE_EARNED_BURST &&
+	    max_burst_rate != 0 && max_burst_rate < avg_rate) {
+		SPDK_ERRLOG("max_burst_rate %" PRIu64 " is below avg_rate %" PRIu64 ".\n",
+			    max_burst_rate, avg_rate);
+		return -EINVAL;
+	}
+
+	/* Keep every rejection above this line, so that a rejected limit leaves
+	 * the current one unchanged.
+	 */
+	global_bucket->mode = qos_mode;
+
+	global_bucket->last_refill_ticks = g_qos_mgr.ticks;
+	global_bucket->late_allowance = 0;
+	global_bucket->steady_level = 0;
+
+	global_bucket->avg_rate = avg_rate;
+
+	global_bucket->per_core_guaranteed_refill = per_core_guaranteed_refill;
+	global_bucket->max_withdraw_batch_size = max_withdraw_batch_size;
+	global_bucket->additive_increase_step = additive_increase_step;
 
 	/* Calculate total batch demand. We want to refill enough to satisfy one
 	 * batched consumption for every local bucket per period.
@@ -1071,14 +1215,15 @@ global_token_bucket_info_json(struct global_token_bucket *global_bucket,
 }
 
 static uint64_t
-local_token_bucket_refill(struct local_token_bucket *local_bucket, uint64_t tokens_to_refill)
+local_token_bucket_refill(struct local_token_bucket *local_bucket, uint64_t tokens_to_refill,
+			  uint64_t *grant_returned)
 {
-	uint64_t effective_cap;
+	uint64_t effective_cap, pushed_out, overflow;
 
 	/* Limit to prevent hoarding during idle periods. */
 	effective_cap = __atomic_load_n(&local_bucket->capacity, __ATOMIC_RELAXED);
 
-	if (!TAILQ_EMPTY(&local_bucket->queued_io)) {
+	if (local_token_bucket_has_queued_io(local_bucket)) {
 		/* Remove the capacity effectively to allow a starved local bucket to
 		 * accumulate its guaranteed share over multiple ticks to satisfy large
 		 * I/O size.
@@ -1086,7 +1231,10 @@ local_token_bucket_refill(struct local_token_bucket *local_bucket, uint64_t toke
 		effective_cap = UINT64_MAX;
 	}
 
-	return atomic_add_capped(&local_bucket->refill_grant, tokens_to_refill, effective_cap);
+	overflow = _atomic_add_capped(&local_bucket->refill_grant, tokens_to_refill, effective_cap,
+				      &pushed_out);
+	*grant_returned += pushed_out;
+	return overflow;
 }
 
 static inline void
@@ -1270,6 +1418,14 @@ local_token_bucket_queue_io_done(struct local_token_bucket *_local_bucket,
 	}
 }
 
+/* Anything that adds I/Os to or removes them from the queue has to call this. */
+static inline void
+local_token_bucket_update_queued_io(struct local_token_bucket *local_bucket)
+{
+	__atomic_store_n(&local_bucket->has_queued_io, !TAILQ_EMPTY(&local_bucket->queued_io),
+			 __ATOMIC_RELAXED);
+}
+
 /*
  * If the queue is empty and the I/O could consume tokens, the rate limiter allows the I/O.
  * Otherwise, the rate limiter places the I/O to the tail of the queue, ensuring FIFO ordering.
@@ -1281,6 +1437,7 @@ local_token_bucket_queue_io(struct local_token_bucket *local_bucket,
 	if (!TAILQ_EMPTY(&local_bucket->queued_io)) {
 		/* To ensure FIFO locally, append this I/O to the list. */
 		TAILQ_INSERT_TAIL(&local_bucket->queued_io, bdev_io, internal.link);
+		local_token_bucket_update_queued_io(local_bucket);
 		local_bucket->stat.throttled_events++;
 		return;
 	}
@@ -1292,6 +1449,7 @@ local_token_bucket_queue_io(struct local_token_bucket *local_bucket,
 		/* Queue was empty and tokens are exhausted: bucket enters throttled state. */
 		local_bucket->throttle_start_tsc = spdk_get_ticks();
 		TAILQ_INSERT_TAIL(&local_bucket->queued_io, bdev_io, internal.link);
+		local_token_bucket_update_queued_io(local_bucket);
 		local_bucket->stat.throttled_events++;
 	}
 }
@@ -1338,6 +1496,7 @@ local_token_bucket_retry_queued_io(struct local_token_bucket *local_bucket, uint
 		}
 	}
 
+	local_token_bucket_update_queued_io(local_bucket);
 	local_token_bucket_stop_throttled_ticks(local_bucket);
 
 	return budget;
@@ -1350,6 +1509,7 @@ local_token_bucket_abort_queued_io(struct local_token_bucket *local_bucket,
 	bool aborted;
 
 	aborted = spdk_bdev_abort_queued_io(&local_bucket->queued_io, bio_to_abort);
+	local_token_bucket_update_queued_io(local_bucket);
 	local_token_bucket_stop_throttled_ticks(local_bucket);
 
 	return aborted;
@@ -1360,6 +1520,7 @@ local_token_bucket_abort_all_queued_io(struct local_token_bucket *local_bucket,
 				       struct spdk_bdev_channel *bdev_ch)
 {
 	spdk_bdev_abort_all_queued_io(&local_bucket->queued_io, bdev_ch);
+	local_token_bucket_update_queued_io(local_bucket);
 	local_token_bucket_stop_throttled_ticks(local_bucket);
 }
 
@@ -1368,6 +1529,7 @@ local_token_bucket_unblock_all_queued_io(struct local_token_bucket *local_bucket
 		struct spdk_bdev_channel *bdev_ch)
 {
 	spdk_bdev_unblock_all_queued_io(&local_bucket->queued_io, bdev_ch);
+	local_token_bucket_update_queued_io(local_bucket);
 	local_token_bucket_stop_throttled_ticks(local_bucket);
 }
 

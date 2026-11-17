@@ -473,6 +473,318 @@ burst_qos_strict_mode(void)
 	poll_threads();
 }
 
+struct ut_late_ctx {
+	struct spdk_bdev_qos			*qos;
+	struct global_token_bucket		*global_bucket;
+	struct local_token_bucket		*local_bucket;
+	struct spdk_io_channel			*io_ch;
+	struct spdk_bdev_qos_channel_impl	*qos_ch_impl;
+	struct bdev_burst_qos_limit_opts	opts;
+	uint64_t				income;
+};
+
+/* A strict rw_iops limit with a refill every tick and an income of 100. */
+static void
+ut_late_setup(struct ut_late_ctx *ctx)
+{
+	struct spdk_bdev_qos_impl *qos_impl;
+	int rc;
+
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->opts = (struct bdev_burst_qos_limit_opts) {
+		.qos_metric = BDEV_QOS_RW_IOPS,
+		.avg_rate = 10000,
+		.qos_mode = BDEV_QOS_MODE_STRICT,
+		.refill_period_us = UT_TICK_US,
+		.per_core_guaranteed_refill = 1,
+		.max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT,
+		.additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT,
+	};
+
+	set_thread(0);
+
+	bdev_burst_qos_library_init();
+
+	ctx->qos = bdev_qos_create("ut_qos");
+
+	qos_impl = bdev_burst_qos_find_impl(ctx->qos);
+	SPDK_CU_ASSERT_FATAL(qos_impl != NULL);
+
+	rc = ut_set_limit_opts(ctx->qos, &ctx->opts);
+	CU_ASSERT(rc == 0);
+
+	ctx->global_bucket = bdev_burst_qos_find_global_bucket(qos_impl, BDEV_QOS_RW_IOPS);
+	SPDK_CU_ASSERT_FATAL(ctx->global_bucket != NULL);
+	CU_ASSERT(ctx->global_bucket->refill_period_ticks == 1);
+	ctx->income = ctx->global_bucket->income_per_refill;
+	CU_ASSERT(ctx->income == 100);
+}
+
+static void
+ut_late_open_channel(struct ut_late_ctx *ctx)
+{
+	struct spdk_bdev_qos_channel *qos_ch;
+
+	set_thread(0);
+	ctx->io_ch = spdk_get_io_channel(ctx->qos);
+	SPDK_CU_ASSERT_FATAL(ctx->io_ch != NULL);
+	qos_ch = spdk_io_channel_get_ctx(ctx->io_ch);
+	ctx->qos_ch_impl = spdk_bdev_qos_channel_find_impl(qos_ch, &bdev_burst_qos_if);
+	SPDK_CU_ASSERT_FATAL(ctx->qos_ch_impl != NULL);
+	ctx->local_bucket = TAILQ_FIRST(&ctx->global_bucket->local_buckets);
+	SPDK_CU_ASSERT_FATAL(ctx->local_bucket != NULL);
+}
+
+static void
+ut_late_teardown(struct ut_late_ctx *ctx)
+{
+	set_thread(0);
+	if (ctx->io_ch != NULL) {
+		spdk_put_io_channel(ctx->io_ch);
+		poll_threads();
+	}
+
+	bdev_qos_destroy(ctx->qos);
+	poll_threads();
+
+	bdev_burst_qos_library_fini();
+	poll_threads();
+}
+
+/*
+ * Leave no token anywhere, queue an I/O, and let the refill run after ticks.
+ * The I/O is throttled until that refill, as it would be during a stall.
+ */
+static void
+ut_late_refill_with_queued_io(struct ut_late_ctx *ctx, uint64_t ticks)
+{
+	struct spdk_bdev_io bdev_io;
+	struct spdk_bdev bdev = { .blocklen = 4096 };
+	enum spdk_bdev_io_status status;
+
+	set_thread(0);
+	ctx->local_bucket->tokens = 0;
+	__atomic_store_n(&ctx->local_bucket->refill_grant, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&ctx->global_bucket->steady_bucket.tokens, 0, __ATOMIC_SEQ_CST);
+
+	status = SPDK_BDEV_IO_STATUS_PENDING;
+	bdev_io_init(&bdev_io, &bdev, SPDK_BDEV_IO_TYPE_READ, 1, &status, io_during_io_done);
+	bdev_qos_channel_impl_queue_io(ctx->qos_ch_impl, &bdev_io);
+	SPDK_CU_ASSERT_FATAL(status == SPDK_BDEV_IO_STATUS_PENDING);
+
+	ut_advance_ticks(ticks);
+	SPDK_CU_ASSERT_FATAL(status == SPDK_BDEV_IO_STATUS_SUCCESS);
+}
+
+/*
+ * A refill late by k periods that finds I/O throttled lets the strict bucket
+ * hold k - 1 periods of income above its capacity. The allowance shrinks by
+ * half a period of income per refill, a refill on time never raises it, and it
+ * never exceeds one second of income.
+ */
+static void
+burst_qos_strict_late_allowance(void)
+{
+	struct ut_late_ctx ctx;
+	uint64_t income, i;
+	int rc;
+
+	ut_late_setup(&ctx);
+	ut_late_open_channel(&ctx);
+	income = ctx.income;
+
+	for (i = 0; i < 10; i++) {
+		ut_advance_ticks(1);
+		CU_ASSERT(ctx.global_bucket->late_allowance == 0);
+	}
+
+	/* I/O throttled at a refill on time adds nothing. */
+	ut_late_refill_with_queued_io(&ctx, 1);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 0);
+
+	ut_late_refill_with_queued_io(&ctx, 5);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 4 * income);
+
+	/* The missed income stays for 8 more periods, half a period less each time. */
+	for (i = 1; i <= 8; i++) {
+		ut_advance_ticks(1);
+		CU_ASSERT(ctx.global_bucket->late_allowance == 4 * income - i * income / 2);
+	}
+	ut_advance_ticks(1);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 0);
+	CU_ASSERT(ctx.global_bucket->steady_bucket.tokens == income);
+
+	/* A stall of 3 seconds is held only up to one second of income. */
+	ut_late_refill_with_queued_io(&ctx, 3 * UT_TICKS_PER_SEC);
+	CU_ASSERT(ctx.global_bucket->late_allowance == ctx.opts.avg_rate);
+
+	/* Setting the limit again drops the allowance. */
+	rc = ut_set_limit_opts(ctx.qos, &ctx.opts);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 0);
+	CU_ASSERT(ctx.global_bucket->steady_bucket.tokens == 0);
+
+	ut_late_teardown(&ctx);
+}
+
+/*
+ * A device with nothing throttled during a stall lost nothing to it. A late
+ * refill keeps only the capacity, so I/O that starts right after a stall of one
+ * second passes no more than a period of income and the guarantee of its core.
+ */
+static void
+burst_qos_strict_late_allowance_idle(void)
+{
+	struct ut_late_ctx ctx;
+	struct spdk_bdev_io bdev_io;
+	struct spdk_bdev bdev = { .blocklen = 4096 };
+	enum spdk_bdev_io_status status;
+	uint64_t passed;
+
+	ut_late_setup(&ctx);
+
+	/* Without a channel. */
+	ut_advance_ticks(1);
+	ut_advance_ticks(UT_TICKS_PER_SEC);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 0);
+	CU_ASSERT(ctx.global_bucket->steady_bucket.tokens == ctx.income);
+
+	/* With an idle channel. */
+	ut_late_open_channel(&ctx);
+	ut_advance_ticks(1);
+	ut_advance_ticks(UT_TICKS_PER_SEC);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 0);
+	CU_ASSERT(ctx.global_bucket->steady_bucket.tokens == ctx.income);
+
+	passed = 0;
+	while (true) {
+		status = SPDK_BDEV_IO_STATUS_PENDING;
+		bdev_io_init(&bdev_io, &bdev, SPDK_BDEV_IO_TYPE_READ, 1, &status, io_during_io_done);
+		bdev_qos_channel_impl_queue_io(ctx.qos_ch_impl, &bdev_io);
+		if (status == SPDK_BDEV_IO_STATUS_PENDING) {
+			break;
+		}
+		passed++;
+		SPDK_CU_ASSERT_FATAL(passed <= ctx.opts.avg_rate);
+	}
+	CU_ASSERT(passed <= ctx.income + ctx.opts.per_core_guaranteed_refill);
+	CU_ASSERT(bdev_burst_qos_channel_abort_queued_io(ctx.qos_ch_impl, &bdev_io) == true);
+
+	ut_late_teardown(&ctx);
+}
+
+/*
+ * An I/O throttled by the IOPS limit is not checked against the byte limit
+ * yet, but it will need byte tokens to catch up as well. A late refill finds
+ * the byte bucket of the channel empty and must still count it as throttled.
+ */
+static void
+burst_qos_strict_late_allowance_metrics(void)
+{
+	struct ut_late_ctx ctx;
+	struct spdk_bdev_qos_impl *qos_impl;
+	struct global_token_bucket *bps_bucket;
+	struct bdev_burst_qos_limit_opts bps_opts = {
+		.qos_metric = BDEV_QOS_RW_BPS,
+		.avg_rate = 100,
+		.qos_mode = BDEV_QOS_MODE_STRICT,
+		.refill_period_us = UT_TICK_US,
+		.per_core_guaranteed_refill = 4096,
+		.max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT,
+		.additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT,
+	};
+	struct local_token_bucket *bps_local_bucket;
+	uint64_t bps_income;
+	int rc;
+
+	ut_late_setup(&ctx);
+
+	rc = ut_set_limit_opts(ctx.qos, &bps_opts);
+	CU_ASSERT(rc == 0);
+	qos_impl = bdev_burst_qos_find_impl(ctx.qos);
+	SPDK_CU_ASSERT_FATAL(qos_impl != NULL);
+	bps_bucket = bdev_burst_qos_find_global_bucket(qos_impl, BDEV_QOS_RW_BPS);
+	SPDK_CU_ASSERT_FATAL(bps_bucket != NULL);
+	CU_ASSERT(bps_bucket->refill_period_ticks == 1);
+	bps_income = bps_bucket->income_per_refill;
+
+	ut_late_open_channel(&ctx);
+	bps_local_bucket = TAILQ_FIRST(&bps_bucket->local_buckets);
+	SPDK_CU_ASSERT_FATAL(bps_local_bucket != NULL);
+
+	ut_late_refill_with_queued_io(&ctx, 5);
+	CU_ASSERT(TAILQ_EMPTY(&bps_local_bucket->queued_io));
+	CU_ASSERT(ctx.global_bucket->late_allowance == 4 * ctx.income);
+	CU_ASSERT(bps_bucket->late_allowance == 4 * bps_income);
+
+	ut_late_teardown(&ctx);
+}
+
+/*
+ * Once the income a late refill banked has been spent, on-time refills must
+ * stop at the steady capacity while the allowance is still running down.
+ */
+static void
+burst_qos_strict_late_allowance_spent(void)
+{
+	struct ut_late_ctx ctx;
+	uint64_t income, i;
+
+	ut_late_setup(&ctx);
+	ut_late_open_channel(&ctx);
+	income = ctx.income;
+
+	/* The grant returned by the next refill banks the late income. */
+	ut_late_refill_with_queued_io(&ctx, 5);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 4 * income);
+	ut_advance_ticks(1);
+	CU_ASSERT(ctx.global_bucket->steady_bucket.tokens ==
+		  income + ctx.global_bucket->late_allowance);
+
+	__atomic_store_n(&ctx.global_bucket->steady_bucket.tokens, 0, __ATOMIC_SEQ_CST);
+
+	/* The first on-time refill adds one period either way. Later ones must
+	 * not keep filling the allowance.
+	 */
+	for (i = 1; i <= 4; i++) {
+		ut_advance_ticks(1);
+		CU_ASSERT(ctx.global_bucket->late_allowance == 4 * income - (i + 1) * income / 2);
+		CU_ASSERT(ctx.global_bucket->steady_bucket.tokens == income);
+	}
+
+	ut_late_teardown(&ctx);
+}
+
+/*
+ * A channel with I/O queued keeps a late refill in its grant. The next refill
+ * finds the queue empty and returns that grant, and the steady bucket holds it
+ * up to the allowance.
+ */
+static void
+burst_qos_strict_late_allowance_grant(void)
+{
+	struct ut_late_ctx ctx;
+	uint64_t income;
+
+	ut_late_setup(&ctx);
+	ut_late_open_channel(&ctx);
+	income = ctx.income;
+
+	/* The queued I/O takes one token out of the grant and leaves the rest. */
+	ut_late_refill_with_queued_io(&ctx, 5);
+	CU_ASSERT(TAILQ_EMPTY(&ctx.local_bucket->queued_io));
+	CU_ASSERT(ctx.global_bucket->late_allowance == 4 * income);
+	CU_ASSERT(ctx.global_bucket->steady_bucket.tokens == 0);
+	CU_ASSERT(ctx.local_bucket->refill_grant == 5 * income - 1);
+
+	ut_advance_ticks(1);
+	CU_ASSERT(ctx.global_bucket->late_allowance == 4 * income - income / 2);
+	CU_ASSERT(ctx.global_bucket->steady_bucket.tokens ==
+		  income + ctx.global_bucket->late_allowance);
+
+	ut_late_teardown(&ctx);
+}
+
 /*
  * A burst_ready bucket starts full, so a burst is served without waiting for a
  * refill. This is what distinguishes it from strict mode.
@@ -658,18 +970,23 @@ burst_qos_earned_burst_mode(void)
 
 /*
  * earned_burst with max_burst_rate equal to avg_rate has no burst bucket, so a
- * late refill leaves the steady bucket above its capacity, like strict mode. A
- * later refill that the local buckets absorb entirely adds nothing to the
- * steady bucket but must still clamp it back.
+ * late refill that finds I/O throttled leaves the steady bucket above its
+ * capacity, like strict mode. A later refill that the local buckets absorb
+ * entirely adds nothing to the steady bucket but must still clamp it back.
  */
 static void
 burst_qos_earned_burst_no_burst_bucket(void)
 {
+	struct spdk_bdev_io bdev_io;
+	struct spdk_bdev bdev = { .blocklen = 4096 };
 	struct spdk_bdev_qos *qos;
 	struct spdk_bdev_qos_impl *qos_impl;
 	struct global_token_bucket *global_bucket;
 	struct local_token_bucket *local_bucket;
 	struct spdk_io_channel *io_ch;
+	struct spdk_bdev_qos_channel *qos_ch;
+	struct spdk_bdev_qos_channel_impl *qos_ch_impl;
+	enum spdk_bdev_io_status status;
 	struct bdev_burst_qos_limit_opts opts = {
 		.qos_metric = BDEV_QOS_RW_IOPS,
 		.avg_rate = 10000,
@@ -705,17 +1022,24 @@ burst_qos_earned_burst_no_burst_bucket(void)
 
 	io_ch = spdk_get_io_channel(qos);
 	SPDK_CU_ASSERT_FATAL(io_ch != NULL);
+	qos_ch = spdk_io_channel_get_ctx(io_ch);
+	qos_ch_impl = spdk_bdev_qos_channel_find_impl(qos_ch, &bdev_burst_qos_if);
+	SPDK_CU_ASSERT_FATAL(qos_ch_impl != NULL);
 	local_bucket = TAILQ_FIRST(&global_bucket->local_buckets);
 	SPDK_CU_ASSERT_FATAL(local_bucket != NULL);
 
-	/* The local bucket returns all of its share, so a refill late by 5 periods
-	 * leaves 5 periods of income in the steady bucket.
+	/* An I/O throttled through a refill late by 5 periods leaves the rest of
+	 * that refill in the grant. The next refill returns the grant, and the
+	 * steady bucket holds it above its capacity.
 	 */
-	__atomic_store_n(&local_bucket->capacity, 0, __ATOMIC_RELAXED);
-	ut_advance_ticks(1);
-	CU_ASSERT(global_bucket->steady_bucket.tokens == income);
+	status = SPDK_BDEV_IO_STATUS_PENDING;
+	bdev_io_init(&bdev_io, &bdev, SPDK_BDEV_IO_TYPE_READ, 1, &status, io_during_io_done);
+	bdev_qos_channel_impl_queue_io(qos_ch_impl, &bdev_io);
+	CU_ASSERT(status == SPDK_BDEV_IO_STATUS_PENDING);
 	ut_advance_ticks(5);
-	CU_ASSERT(global_bucket->steady_bucket.tokens == 5 * income);
+	CU_ASSERT(status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	ut_advance_ticks(1);
+	CU_ASSERT(global_bucket->steady_bucket.tokens > income);
 
 	/* The local bucket now absorbs all of its share, so the refills add
 	 * nothing to the steady bucket.
@@ -854,6 +1178,38 @@ burst_qos_refill_period(void)
 	CU_ASSERT(rc == 0);
 
 	CU_ASSERT(global_bucket->refill_period_ticks == 1);
+
+	/*
+	 * A period too short for one token per refill is rejected, and the limit
+	 * in place is kept. 1000 IOPS needs a period of at least 1 ms.
+	 */
+	g_qos_opts.tick_period_us = 100;
+	opts = (struct bdev_burst_qos_limit_opts) {
+		.qos_metric = BDEV_QOS_RW_IOPS,
+		.avg_rate = 1000,
+		.qos_mode = BDEV_QOS_MODE_STRICT,
+		.refill_period_us = 900,
+		.per_core_guaranteed_refill = 1,
+		.max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT,
+		.additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT,
+	};
+	rc = 0;
+	bdev_burst_qos_set_limit_json(qos, &opts, set_limit_done, &rc);
+	poll_threads();
+	CU_ASSERT(rc == -EINVAL);
+
+	CU_ASSERT(global_bucket->avg_rate == 100000);
+	CU_ASSERT(global_bucket->refill_period_ticks == 1);
+
+	opts.refill_period_us = 1000;
+	rc = -1;
+	bdev_burst_qos_set_limit_json(qos, &opts, set_limit_done, &rc);
+	poll_threads();
+	CU_ASSERT(rc == 0);
+
+	CU_ASSERT(global_bucket->avg_rate == 1000);
+	CU_ASSERT(global_bucket->income_per_refill >= 1);
+	g_qos_opts.tick_period_us = UT_TICK_US;
 
 	bdev_qos_destroy(qos);
 	poll_threads();
@@ -1761,11 +2117,11 @@ burst_qos_load_app_thread_stall(void)
 }
 
 /*
- * 64 outstanding I/Os can take a normal refill as they complete, and cannot take
- * a second one before the next refill clamps the steady bucket. A stall that
- * spans a refill therefore loses income at a device latency of 600 us. The same
- * stall loses none when the refill period is longer than the stall, because the
- * late refill then pays only one period.
+ * 64 outstanding I/Os at a device latency of 600 us pass about 1.5 times the
+ * limit, so they cannot spend the income a stall missed within one period. The
+ * steady bucket keeps the missed income for twice as long as it was missed, so
+ * a stall that spans a refill loses none. A refill period longer than the stall
+ * loses none either, because the late refill then pays only one period.
  */
 static void
 burst_qos_load_longer_refill_period(void)
@@ -1782,8 +2138,8 @@ burst_qos_load_longer_refill_period(void)
 	params.stall_every = 10;
 	rate = ut_load_run(&params);
 	CU_ASSERT(g_load.period_us == 30000);
-	CU_ASSERT(rate <= params.avg_rate * 97 / 100);
-	CU_ASSERT(rate >= params.avg_rate * 90 / 100);
+	CU_ASSERT(rate <= params.avg_rate);
+	CU_ASSERT(rate >= params.avg_rate * 99 / 100);
 
 	/* 100 ms is longer than the stall. Same 30 ms stall, still every 300 ms. */
 	params.refill_period_us = 100000;
@@ -1792,6 +2148,40 @@ burst_qos_load_longer_refill_period(void)
 	CU_ASSERT(g_load.period_us == 100000);
 	CU_ASSERT(rate <= params.avg_rate);
 	CU_ASSERT(rate >= params.avg_rate * 99 / 100);
+}
+
+/*
+ * A stall of the app thread of 800 ms every 3 seconds, with the load on one
+ * core that is not the app thread and a device that passes about 1.8 times the
+ * limit. A late refill misses 7 periods of income, which the steady bucket used
+ * to keep for one period only, so the rate fell to about 79%. The measurement
+ * covers whole stalls and their catch-up.
+ */
+static void
+burst_qos_load_long_stall(void)
+{
+	struct ut_load_params params;
+	uint32_t j;
+	uint64_t rate;
+
+	for (j = 0; j < 2; j++) {
+		ut_load_params_init(&params);
+		params.avg_rate = 9000;
+		params.refill_period_us = 100000;
+		params.per_core_guaranteed_refill = 16;
+		params.qd[1] = 32;
+		params.rtt_us = 2000;
+		params.stall_every = 30;
+		params.stall_us = 800000;
+		params.warmup_periods = 20;
+		params.measure_periods = 270;
+		params.loaded_channels_only = j == 1;
+
+		rate = ut_load_run(&params);
+		CU_ASSERT(g_load.period_us == 100000);
+		CU_ASSERT(rate <= params.avg_rate);
+		CU_ASSERT(rate >= params.avg_rate * 99 / 100);
+	}
 }
 
 /*
@@ -1848,6 +2238,11 @@ main(int argc, char **argv)
 	suite = CU_add_suite("bdev_burst_qos", NULL, NULL);
 
 	CU_ADD_TEST(suite, burst_qos_strict_mode);
+	CU_ADD_TEST(suite, burst_qos_strict_late_allowance);
+	CU_ADD_TEST(suite, burst_qos_strict_late_allowance_idle);
+	CU_ADD_TEST(suite, burst_qos_strict_late_allowance_metrics);
+	CU_ADD_TEST(suite, burst_qos_strict_late_allowance_spent);
+	CU_ADD_TEST(suite, burst_qos_strict_late_allowance_grant);
 	CU_ADD_TEST(suite, burst_qos_burst_ready_mode);
 	CU_ADD_TEST(suite, burst_qos_earned_burst_mode);
 	CU_ADD_TEST(suite, burst_qos_earned_burst_no_burst_bucket);
@@ -1859,6 +2254,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, burst_qos_load_uneven);
 	CU_ADD_TEST(suite, burst_qos_load_app_thread_stall);
 	CU_ADD_TEST(suite, burst_qos_load_longer_refill_period);
+	CU_ADD_TEST(suite, burst_qos_load_long_stall);
 	CU_ADD_TEST(suite, burst_qos_load_large_io);
 
 	allocate_cores(UT_NUM_CORES);
