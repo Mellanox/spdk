@@ -657,6 +657,86 @@ burst_qos_earned_burst_mode(void)
 }
 
 /*
+ * earned_burst with max_burst_rate equal to avg_rate has no burst bucket, so a
+ * late refill leaves the steady bucket above its capacity, like strict mode. A
+ * later refill that the local buckets absorb entirely adds nothing to the
+ * steady bucket but must still clamp it back.
+ */
+static void
+burst_qos_earned_burst_no_burst_bucket(void)
+{
+	struct spdk_bdev_qos *qos;
+	struct spdk_bdev_qos_impl *qos_impl;
+	struct global_token_bucket *global_bucket;
+	struct local_token_bucket *local_bucket;
+	struct spdk_io_channel *io_ch;
+	struct bdev_burst_qos_limit_opts opts = {
+		.qos_metric = BDEV_QOS_RW_IOPS,
+		.avg_rate = 10000,
+		.qos_mode = BDEV_QOS_MODE_EARNED_BURST,
+		.max_burst_rate = 10000,
+		.refill_period_us = UT_TICK_US,
+		.per_core_guaranteed_refill = 1,
+		.max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT,
+		.additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT,
+	};
+	uint64_t income, i;
+	int rc;
+
+	set_thread(0);
+
+	bdev_burst_qos_library_init();
+
+	qos = bdev_qos_create("ut_qos");
+
+	qos_impl = bdev_burst_qos_find_impl(qos);
+	SPDK_CU_ASSERT_FATAL(qos_impl != NULL);
+
+	rc = ut_set_limit_opts(qos, &opts);
+	CU_ASSERT(rc == 0);
+
+	global_bucket = bdev_burst_qos_find_global_bucket(qos_impl, BDEV_QOS_RW_IOPS);
+	SPDK_CU_ASSERT_FATAL(global_bucket != NULL);
+	CU_ASSERT(global_bucket->burst_bucket.capacity == 0);
+	CU_ASSERT(global_bucket->refill_period_ticks == 1);
+	income = global_bucket->income_per_refill;
+	CU_ASSERT(income == 100);
+	CU_ASSERT(global_bucket->steady_bucket.capacity == income);
+
+	io_ch = spdk_get_io_channel(qos);
+	SPDK_CU_ASSERT_FATAL(io_ch != NULL);
+	local_bucket = TAILQ_FIRST(&global_bucket->local_buckets);
+	SPDK_CU_ASSERT_FATAL(local_bucket != NULL);
+
+	/* The local bucket returns all of its share, so a refill late by 5 periods
+	 * leaves 5 periods of income in the steady bucket.
+	 */
+	__atomic_store_n(&local_bucket->capacity, 0, __ATOMIC_RELAXED);
+	ut_advance_ticks(1);
+	CU_ASSERT(global_bucket->steady_bucket.tokens == income);
+	ut_advance_ticks(5);
+	CU_ASSERT(global_bucket->steady_bucket.tokens == 5 * income);
+
+	/* The local bucket now absorbs all of its share, so the refills add
+	 * nothing to the steady bucket.
+	 */
+	__atomic_store_n(&local_bucket->capacity, UINT64_MAX, __ATOMIC_RELAXED);
+	for (i = 0; i < 9; i++) {
+		ut_advance_ticks(1);
+	}
+	CU_ASSERT(global_bucket->steady_bucket.tokens == income);
+
+	spdk_put_io_channel(io_ch);
+	poll_threads();
+
+	bdev_qos_destroy(qos);
+	poll_threads();
+
+	bdev_burst_qos_library_fini();
+	poll_threads();
+}
+
+/*
  * The refill period is derived in whole ticks, and is stretched until a single
  * refill covers the guaranteed share of every core. The income follows from the
  * period, so the enforced rate stays at avg_rate either way.
@@ -1770,6 +1850,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, burst_qos_strict_mode);
 	CU_ADD_TEST(suite, burst_qos_burst_ready_mode);
 	CU_ADD_TEST(suite, burst_qos_earned_burst_mode);
+	CU_ADD_TEST(suite, burst_qos_earned_burst_no_burst_bucket);
 	CU_ADD_TEST(suite, burst_qos_refill_period);
 	CU_ADD_TEST(suite, burst_qos_set_limit_params);
 	CU_ADD_TEST(suite, burst_qos_get_stats);
