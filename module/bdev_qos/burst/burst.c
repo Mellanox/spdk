@@ -25,6 +25,7 @@
 #define BDEV_QOS_DEFAULT_PER_CORE_REFILL_IOS	64
 #define BDEV_QOS_DEFAULT_PER_CORE_REFILL_BYTES	(64 * 65536)
 #define BDEV_QOS_DEFAULT_RETRY_BUDGET		256
+#define BDEV_QOS_IDLE_REFILLS			4
 
 /** Metric controlled by QoS rate limit */
 enum bdev_qos_metric {
@@ -148,6 +149,9 @@ struct global_token_bucket {
 	/* Number of local buckets for this global bucket. */
 	uint32_t num_local_buckets;
 
+	/* Number of local buckets that are not idle. Protected by the spinlock. */
+	uint32_t num_active_buckets;
+
 	/* Local buckets for this global bucket. */
 	TAILQ_HEAD(, local_token_bucket) local_buckets;
 
@@ -201,6 +205,17 @@ struct local_token_bucket {
 
 	/* Tokens allocated by the refill operation, waiting to be claimed. */
 	uint64_t refill_grant;
+
+	/* Set by the owning I/O thread when it claims or withdraws tokens, and
+	 * cleared by the refill poller. Accessed with atomics.
+	 */
+	bool active;
+
+	/* Consecutive refills that found this local bucket neither active nor
+	 * throttled, saturated at BDEV_QOS_IDLE_REFILLS, where the local bucket
+	 * is idle. Protected by the spinlock of the global bucket.
+	 */
+	uint64_t idle_refills;
 
 	/* List to queue the I/Os blocked to this bucket. */
 	bdev_io_tailq_t queued_io;
@@ -713,6 +728,70 @@ local_token_bucket_channel_has_queued_io(struct local_token_bucket *local_bucket
 	return false;
 }
 
+static inline bool
+local_token_bucket_is_idle(struct local_token_bucket *local_bucket)
+{
+	return local_bucket->idle_refills >= BDEV_QOS_IDLE_REFILLS;
+}
+
+/*
+ * A local bucket becomes idle after BDEV_QOS_IDLE_REFILLS refills without
+ * claiming or withdrawing tokens and without I/O queued in its channel. An idle
+ * local bucket gets no share of the refills, so it holds no grant. Its first
+ * claim or withdrawal makes it active again at the next refill, and until then
+ * it takes from the global bucket.
+ *
+ * \param local_bucket Local token bucket.
+ * \param queued Whether I/O is queued in the channel of the local bucket.
+ * \param num_refills Number of refill periods since the last refill.
+ * \param grant_returned Incremented by the grant taken back.
+ *
+ * \return the grant taken back from a local bucket that has just become idle.
+ */
+static uint64_t
+local_token_bucket_update_idle(struct local_token_bucket *local_bucket, bool queued,
+			       uint64_t num_refills, uint64_t *grant_returned)
+{
+	struct global_token_bucket *global_bucket = local_bucket->global_bucket;
+	bool busy, was_idle;
+	uint64_t grant;
+
+	/* One sample per refill. A claim or withdrawal that sets active after this
+	 * exchange is counted at the next refill.
+	 */
+	busy = __atomic_exchange_n(&local_bucket->active, false, __ATOMIC_RELAXED) || queued;
+	was_idle = local_token_bucket_is_idle(local_bucket);
+	if (busy) {
+		local_bucket->idle_refills = 0;
+	} else if (!was_idle) {
+		local_bucket->idle_refills = spdk_min(local_bucket->idle_refills + num_refills,
+						      BDEV_QOS_IDLE_REFILLS);
+	}
+
+	/* No change: busy and was active, quiet and was idle, or quiet and was
+	 * active but still short of BDEV_QOS_IDLE_REFILLS quiet refills.
+	 */
+	if (local_token_bucket_is_idle(local_bucket) == was_idle) {
+		return 0;
+	}
+
+	/* Busy and was idle, so active again. */
+	if (was_idle) {
+		global_bucket->num_active_buckets++;
+		return 0;
+	}
+
+	/* Quiet and was active, and has reached BDEV_QOS_IDLE_REFILLS quiet
+	 * refills, so idle now.
+	 */
+	assert(global_bucket->num_active_buckets > 0);
+	global_bucket->num_active_buckets--;
+
+	grant = __atomic_exchange_n(&local_bucket->refill_grant, 0, __ATOMIC_RELAXED);
+	*grant_returned += grant;
+	return grant;
+}
+
 /*
  * To ensure the average rate is maintained accurately even if the periodic timer is
  * delayed or missed, the refill function calculates elapsed_ticks by itself.
@@ -727,7 +806,7 @@ global_token_bucket_refill(struct global_token_bucket *global_bucket)
 	uint64_t elapsed_ticks, num_refills;
 	uint64_t tokens_to_refill, fair_share, to_global, grant_returned;
 	struct local_token_bucket *local_bucket;
-	bool has_late_allowance, throttled;
+	bool has_late_allowance, throttled, queued;
 
 	assert(spdk_thread_is_app_thread(NULL));
 
@@ -753,19 +832,27 @@ global_token_bucket_refill(struct global_token_bucket *global_bucket)
 	has_late_allowance = global_token_bucket_has_late_allowance(global_bucket);
 	throttled = false;
 	grant_returned = 0;
+	to_global = 0;
 	spdk_spin_lock(&global_bucket->spinlock);
-	if (global_bucket->num_local_buckets == 0) {
-		to_global = tokens_to_refill;
+	TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
+		queued = local_token_bucket_channel_has_queued_io(local_bucket);
+		/* No refill ran during the stall, so I/O throttled then is
+		 * still queued.
+		 */
+		throttled = throttled || queued;
+		to_global += local_token_bucket_update_idle(local_bucket, queued, num_refills,
+				&grant_returned);
+	}
+
+	if (global_bucket->num_active_buckets == 0) {
+		to_global += tokens_to_refill;
 	} else {
-		fair_share = tokens_to_refill / global_bucket->num_local_buckets;
-		to_global = tokens_to_refill % global_bucket->num_local_buckets;
+		fair_share = tokens_to_refill / global_bucket->num_active_buckets;
+		to_global += tokens_to_refill % global_bucket->num_active_buckets;
 
 		TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
-			/* No refill ran during the stall, so I/O throttled then is
-			 * still queued.
-			 */
-			if (has_late_allowance && num_refills > 1 && !throttled) {
-				throttled = local_token_bucket_channel_has_queued_io(local_bucket);
+			if (local_token_bucket_is_idle(local_bucket)) {
+				continue;
 			}
 			to_global += local_token_bucket_refill(local_bucket, fair_share,
 							       &grant_returned);
@@ -846,6 +933,8 @@ global_token_bucket_add_local_bucket(struct global_token_bucket *global_bucket,
 	spdk_spin_lock(&global_bucket->spinlock);
 	TAILQ_INSERT_TAIL(&global_bucket->local_buckets, local_bucket, link);
 	global_bucket->num_local_buckets++;
+	local_bucket->idle_refills = 0;
+	global_bucket->num_active_buckets++;
 	spdk_spin_unlock(&global_bucket->spinlock);
 }
 
@@ -857,6 +946,10 @@ global_token_bucket_remove_local_bucket(struct global_token_bucket *global_bucke
 	TAILQ_REMOVE(&global_bucket->local_buckets, local_bucket, link);
 	assert(global_bucket->num_local_buckets > 0);
 	global_bucket->num_local_buckets--;
+	if (!local_token_bucket_is_idle(local_bucket)) {
+		assert(global_bucket->num_active_buckets > 0);
+		global_bucket->num_active_buckets--;
+	}
 	spdk_spin_unlock(&global_bucket->spinlock);
 }
 
@@ -1281,6 +1374,13 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 	if (local_bucket->tokens >= tokens_needed) {
 		local_bucket->tokens -= tokens_needed;
 		return true;
+	}
+
+	/* Written at most once per refill, so the refill poller clearing it does
+	 * not bounce the cache line on every I/O.
+	 */
+	if (!__atomic_load_n(&local_bucket->active, __ATOMIC_RELAXED)) {
+		__atomic_store_n(&local_bucket->active, true, __ATOMIC_RELAXED);
 	}
 
 	/* Move from 'guaranteed' mailbox to 'tokens' wallet. The grant is this core's,

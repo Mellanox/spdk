@@ -744,9 +744,11 @@ burst_qos_strict_late_allowance_spent(void)
 	__atomic_store_n(&ctx.global_bucket->steady_bucket.tokens, 0, __ATOMIC_SEQ_CST);
 
 	/* The first on-time refill adds one period either way. Later ones must
-	 * not keep filling the allowance.
+	 * not keep filling the allowance. The channel is kept active so that it
+	 * does not return its grant as an idle one.
 	 */
 	for (i = 1; i <= 4; i++) {
+		__atomic_store_n(&ctx.local_bucket->active, true, __ATOMIC_RELAXED);
 		ut_advance_ticks(1);
 		CU_ASSERT(ctx.global_bucket->late_allowance == 4 * income - (i + 1) * income / 2);
 		CU_ASSERT(ctx.global_bucket->steady_bucket.tokens == income);
@@ -1789,6 +1791,238 @@ burst_qos_add_capped(void)
 	CU_ASSERT(overflow == 10);
 }
 
+struct ut_idle_ch {
+	uint32_t				thread;
+	struct spdk_io_channel			*io_ch;
+	struct spdk_bdev_qos_channel_impl	*impl;
+	struct local_token_bucket		*local_bucket;
+};
+
+static void
+ut_idle_open_channel(struct spdk_bdev_qos *qos, struct ut_idle_ch *ch, uint32_t thread)
+{
+	struct spdk_bdev_qos_channel *qos_ch;
+
+	ch->thread = thread;
+	set_thread(thread);
+	ch->io_ch = spdk_get_io_channel(qos);
+	SPDK_CU_ASSERT_FATAL(ch->io_ch != NULL);
+	qos_ch = spdk_io_channel_get_ctx(ch->io_ch);
+	ch->impl = spdk_bdev_qos_channel_find_impl(qos_ch, &bdev_burst_qos_if);
+	SPDK_CU_ASSERT_FATAL(ch->impl != NULL);
+	ch->local_bucket = &bdev_burst_qos_channel(ch->impl)->local_buckets[BDEV_QOS_RW_IOPS];
+	set_thread(0);
+}
+
+static void
+ut_idle_close_channel(struct ut_idle_ch *ch)
+{
+	set_thread(ch->thread);
+	spdk_put_io_channel(ch->io_ch);
+	set_thread(0);
+	poll_threads();
+}
+
+/*
+ * Submit an I/O with nothing cached locally, so that it has to claim or
+ * withdraw tokens. An I/O that has to wait is aborted.
+ */
+static void
+ut_idle_submit(struct ut_idle_ch *ch)
+{
+	struct spdk_bdev_io bdev_io;
+	struct spdk_bdev bdev = { .blocklen = 4096 };
+	enum spdk_bdev_io_status status;
+
+	set_thread(ch->thread);
+	ch->local_bucket->tokens = 0;
+	status = SPDK_BDEV_IO_STATUS_PENDING;
+	bdev_io_init(&bdev_io, &bdev, SPDK_BDEV_IO_TYPE_READ, 1, &status, io_during_io_done);
+	bdev_qos_channel_impl_queue_io(ch->impl, &bdev_io);
+	if (status == SPDK_BDEV_IO_STATUS_PENDING) {
+		CU_ASSERT(bdev_burst_qos_channel_abort_queued_io(ch->impl, &bdev_io) == true);
+	}
+	set_thread(0);
+}
+
+/*
+ * A local bucket that neither claims nor withdraws tokens for
+ * BDEV_QOS_IDLE_REFILLS refills becomes idle. It returns its grant and gets no
+ * share of the refills, which go to the active local bucket instead. Its next
+ * I/O makes it active again.
+ */
+static void
+burst_qos_idle_local_bucket(void)
+{
+	struct spdk_bdev_io bdev_io;
+	struct spdk_bdev bdev = { .blocklen = 4096 };
+	struct spdk_bdev_qos *qos;
+	struct spdk_bdev_qos_impl *qos_impl;
+	struct global_token_bucket *global_bucket;
+	struct ut_idle_ch ch[2];
+	struct bdev_burst_qos_limit_opts opts = {
+		.qos_metric = BDEV_QOS_RW_IOPS,
+		.avg_rate = 10000,
+		.qos_mode = BDEV_QOS_MODE_STRICT,
+		.refill_period_us = UT_TICK_US,
+		.per_core_guaranteed_refill = 8,
+		.max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT,
+		.additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT,
+	};
+	enum spdk_bdev_io_status status;
+	uint64_t income, i;
+	int rc;
+
+	set_thread(0);
+
+	bdev_burst_qos_library_init();
+
+	qos = bdev_qos_create("ut_qos");
+
+	qos_impl = bdev_burst_qos_find_impl(qos);
+	SPDK_CU_ASSERT_FATAL(qos_impl != NULL);
+
+	rc = ut_set_limit_opts(qos, &opts);
+	CU_ASSERT(rc == 0);
+
+	global_bucket = bdev_burst_qos_find_global_bucket(qos_impl, BDEV_QOS_RW_IOPS);
+	SPDK_CU_ASSERT_FATAL(global_bucket != NULL);
+	CU_ASSERT(global_bucket->refill_period_ticks == 1);
+	income = global_bucket->income_per_refill;
+	CU_ASSERT(income == 100);
+
+	ut_idle_open_channel(qos, &ch[0], 0);
+	ut_idle_open_channel(qos, &ch[1], 1);
+	CU_ASSERT(global_bucket->num_active_buckets == 2);
+
+	/* The quiet channel keeps its guarantee until the last refill before it
+	 * becomes idle.
+	 */
+	for (i = 1; i < BDEV_QOS_IDLE_REFILLS; i++) {
+		ut_idle_submit(&ch[0]);
+		ut_advance_ticks(1);
+		CU_ASSERT(global_bucket->num_active_buckets == 2);
+		CU_ASSERT(!local_token_bucket_is_idle(ch[1].local_bucket));
+	}
+	CU_ASSERT(ch[1].local_bucket->refill_grant == opts.per_core_guaranteed_refill);
+
+	ut_idle_submit(&ch[0]);
+	ut_advance_ticks(1);
+	CU_ASSERT(global_bucket->num_active_buckets == 1);
+	CU_ASSERT(!local_token_bucket_is_idle(ch[0].local_bucket));
+	CU_ASSERT(local_token_bucket_is_idle(ch[1].local_bucket));
+	CU_ASSERT(ch[1].local_bucket->refill_grant == 0);
+
+	/* The whole income goes to the active channel. Its capacity is lifted to
+	 * see the share it gets.
+	 */
+	__atomic_store_n(&ch[0].local_bucket->capacity, UINT64_MAX, __ATOMIC_RELAXED);
+	ut_idle_submit(&ch[0]);
+	__atomic_store_n(&ch[0].local_bucket->refill_grant, 0, __ATOMIC_RELAXED);
+	ut_advance_ticks(1);
+	CU_ASSERT(ch[0].local_bucket->refill_grant == income);
+	CU_ASSERT(ch[1].local_bucket->refill_grant == 0);
+
+	/* An I/O wakes the idle channel up, at the latest at the next refill. */
+	set_thread(1);
+	ch[1].local_bucket->tokens = 0;
+	status = SPDK_BDEV_IO_STATUS_PENDING;
+	bdev_io_init(&bdev_io, &bdev, SPDK_BDEV_IO_TYPE_READ, 1, &status, io_during_io_done);
+	bdev_qos_channel_impl_queue_io(ch[1].impl, &bdev_io);
+	set_thread(0);
+
+	ut_idle_submit(&ch[0]);
+	__atomic_store_n(&ch[0].local_bucket->refill_grant, 0, __ATOMIC_RELAXED);
+	ut_advance_ticks(1);
+	CU_ASSERT(status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(global_bucket->num_active_buckets == 2);
+	CU_ASSERT(!local_token_bucket_is_idle(ch[1].local_bucket));
+	CU_ASSERT(ch[0].local_bucket->refill_grant == income / 2);
+
+	ut_idle_close_channel(&ch[0]);
+	ut_idle_close_channel(&ch[1]);
+
+	bdev_qos_destroy(qos);
+	poll_threads();
+
+	bdev_burst_qos_library_fini();
+	poll_threads();
+}
+
+/*
+ * The refill period is derived for every core when the limit is set, and idle
+ * cores do not change it.
+ */
+static void
+burst_qos_idle_refill_period(void)
+{
+	struct spdk_bdev_qos *qos;
+	struct spdk_bdev_qos_impl *qos_impl;
+	struct global_token_bucket *global_bucket;
+	struct ut_idle_ch ch[2];
+	struct bdev_burst_qos_limit_opts opts = {
+		.qos_metric = BDEV_QOS_RW_IOPS,
+		.avg_rate = 1000,
+		.qos_mode = BDEV_QOS_MODE_STRICT,
+		.refill_period_us = UT_TICK_US,
+		.per_core_guaranteed_refill = 64,
+		.max_withdraw_batch_size = BDEV_BURST_QOS_LIMIT_DEFAULT,
+		.additive_increase_step = BDEV_BURST_QOS_LIMIT_DEFAULT,
+	};
+	uint64_t all_cores_ticks, income, i;
+	int rc;
+
+	set_thread(0);
+
+	bdev_burst_qos_library_init();
+
+	qos = bdev_qos_create("ut_qos");
+
+	qos_impl = bdev_burst_qos_find_impl(qos);
+	SPDK_CU_ASSERT_FATAL(qos_impl != NULL);
+
+	rc = ut_set_limit_opts(qos, &opts);
+	CU_ASSERT(rc == 0);
+
+	global_bucket = bdev_burst_qos_find_global_bucket(qos_impl, BDEV_QOS_RW_IOPS);
+	SPDK_CU_ASSERT_FATAL(global_bucket != NULL);
+
+	all_cores_ticks = spdk_divide_round_up(opts.per_core_guaranteed_refill * UT_NUM_CORES *
+					       UT_TICKS_PER_SEC, opts.avg_rate);
+	SPDK_CU_ASSERT_FATAL(all_cores_ticks > 1);
+	CU_ASSERT(global_bucket->refill_period_ticks == all_cores_ticks);
+	income = global_bucket->income_per_refill;
+
+	ut_idle_open_channel(qos, &ch[0], 0);
+	ut_idle_open_channel(qos, &ch[1], 1);
+
+	/* Both channels are active until the quiet one becomes idle. */
+	for (i = 1; i <= BDEV_QOS_IDLE_REFILLS; i++) {
+		CU_ASSERT(global_bucket->refill_period_ticks == all_cores_ticks);
+		ut_idle_submit(&ch[0]);
+		ut_advance_ticks(global_bucket->refill_period_ticks);
+	}
+	CU_ASSERT(global_bucket->num_active_buckets == 1);
+	CU_ASSERT(global_bucket->refill_period_ticks == all_cores_ticks);
+	CU_ASSERT(global_bucket->income_per_refill == income);
+
+	for (i = 0; i <= BDEV_QOS_IDLE_REFILLS; i++) {
+		ut_advance_ticks(global_bucket->refill_period_ticks);
+	}
+	CU_ASSERT(global_bucket->num_active_buckets == 0);
+	CU_ASSERT(global_bucket->refill_period_ticks == all_cores_ticks);
+	CU_ASSERT(global_bucket->income_per_refill == income);
+
+	ut_idle_close_channel(&ch[0]);
+	ut_idle_close_channel(&ch[1]);
+
+	bdev_qos_destroy(qos);
+	poll_threads();
+
+	bdev_burst_qos_library_fini();
+	poll_threads();
+}
+
 /*
  * A closed loop load: every channel keeps its own number of I/Os outstanding,
  * and an I/O that passes the rate limiter spends rtt_us in the device before
@@ -2251,6 +2485,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, burst_qos_get_stats);
 	CU_ADD_TEST(suite, burst_qos_drain_cursor);
 	CU_ADD_TEST(suite, burst_qos_add_capped);
+	CU_ADD_TEST(suite, burst_qos_idle_local_bucket);
+	CU_ADD_TEST(suite, burst_qos_idle_refill_period);
 	CU_ADD_TEST(suite, burst_qos_load_uneven);
 	CU_ADD_TEST(suite, burst_qos_load_app_thread_stall);
 	CU_ADD_TEST(suite, burst_qos_load_longer_refill_period);

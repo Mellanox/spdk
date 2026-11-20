@@ -3368,6 +3368,9 @@ way. A large per_core_guaranteed_refill at a low avg_rate is therefore the usual
 unexpectedly high p99 alongside a correct average rate, and passing a host's total queue depth
 instead of its per-core depth is the usual cause of a large per_core_guaranteed_refill.
 
+A core is idle after 4 refills without taking tokens and without I/O waiting for tokens, and gets
+no share of the refills until its next I/O.
+
 io_burst is the former name of per_core_guaranteed_refill and is still accepted as an alias, so that
 existing callers and saved configurations keep working. New callers should use
 per_core_guaranteed_refill. If a request carries both keys, whichever appears later in it takes
