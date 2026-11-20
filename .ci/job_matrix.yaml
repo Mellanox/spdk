@@ -27,7 +27,7 @@ kubernetes:
       dockerImage: "artifactory.pdx.nvidia.com/quay-remote/podman/stable:v5.5.1"
 
 env:
-  DOCA_VER: 3.5.0
+  DOCA_VER: 3.6.0
   REGISTRY_AUTH_FILE: '/mnt/secret_podman/config_podman.json'
   GIT_SSH_COMMAND: 'ssh -o StrictHostKeyChecking=no'
 
