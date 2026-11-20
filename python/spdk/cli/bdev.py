@@ -1336,9 +1336,12 @@ def add_parser(subparsers):
     p.add_argument('-t', '--max-burst-time-in-sec', help="""The maximum duration max_burst_rate can be sustained
     (Relevant only for earned_burst mode)""", type=int)
     p.add_argument('-p', '--refill-period-us',
-                   help='Requested refill period in microseconds. A lower bound only', type=int)
+                   help="""Requested refill period in microseconds. With a per_core_guaranteed_refill, a lower
+    bound only; the period is stretched until a single refill covers the guaranteed refill of every
+    core, up to one second.""", type=int)
     p.add_argument('-i', '--per-core-guaranteed-refill', '--io-burst',
-                   help="""Tokens every core is guaranteed from each refill, per core.
+                   help="""0, the default, shares each refill among the cores by their demand. Otherwise,
+    the tokens every core is guaranteed from each refill, per core.
     Multiplied by the core count to derive the refill period.
     --io-burst is the former name of this option and is still accepted""", type=int)
     p.add_argument('-z', '--max-withdraw-batch-size', help='Max withdraw batch size for this bucket', type=int)

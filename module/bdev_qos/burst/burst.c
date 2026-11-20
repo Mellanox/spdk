@@ -22,8 +22,6 @@
 #define BDEV_QOS_BYTE_ADDITIVE_INCREASE_STEP	16384
 #define BDEV_QOS_MIN_IO_PER_SEC			1000
 #define BDEV_QOS_MIN_BYTE_PER_SEC		(1024 * 1024)
-#define BDEV_QOS_DEFAULT_PER_CORE_REFILL_IOS	64
-#define BDEV_QOS_DEFAULT_PER_CORE_REFILL_BYTES	(64 * 65536)
 #define BDEV_QOS_DEFAULT_RETRY_BUDGET		256
 #define BDEV_QOS_IDLE_REFILLS			4
 
@@ -152,6 +150,16 @@ struct global_token_bucket {
 	/* Number of local buckets that are not idle. Protected by the spinlock. */
 	uint32_t num_active_buckets;
 
+	/* Rotates which local buckets with I/O queued get the remainder of a
+	 * refill shared by demand. Protected by the spinlock.
+	 */
+	uint32_t remainder_cursor;
+
+	/* Tokens held by local buckets removed since the last refill, which the
+	 * next refill returns to the global bucket. Protected by the spinlock.
+	 */
+	uint64_t released;
+
 	/* Local buckets for this global bucket. */
 	TAILQ_HEAD(, local_token_bucket) local_buckets;
 
@@ -164,7 +172,9 @@ struct global_token_bucket {
 	/* The duration in seconds for which the burst rate is maintained. */
 	uint64_t max_burst_time_in_sec;
 
-	/* Max I/O allowed in a single burst */
+	/* Tokens every local bucket is guaranteed from each refill. 0 shares each
+	 * refill by the demand of the local buckets instead.
+	 */
 	uint64_t per_core_guaranteed_refill;
 
 	/* Minimum batch size to withdraw for this bucket. */
@@ -199,7 +209,8 @@ struct local_token_bucket {
 	 * This limits how many tokens an idle or low-load local bucket can buffer.
 	 * This limit is strictly enforced when the I/O queue is empty, but effectively
 	 * ignored when I/Os are queued to allow accumulation for requests larger than
-	 * the bucket size.
+	 * the bucket size. Unused when the refill is shared by demand, which caps
+	 * the grant at the share instead.
 	 */
 	uint64_t capacity;
 
@@ -216,6 +227,30 @@ struct local_token_bucket {
 	 * is idle. Protected by the spinlock of the global bucket.
 	 */
 	uint64_t idle_refills;
+
+	/* Tokens claimed from the grant or withdrawn from the global bucket so
+	 * far. Written only by the owning I/O thread, and read by the refill
+	 * poller, with atomics.
+	 */
+	uint64_t taken;
+
+	/* last_taken, demand, share and unbounded are protected by the spinlock of
+	 * the global bucket.
+	 */
+
+	/* taken when the last refill ran. */
+	uint64_t last_taken;
+
+	/* Estimated tokens this local bucket spends in a refill period. */
+	uint64_t demand;
+
+	/* Share of the current refill when the refill is shared by demand. Valid
+	 * only while unbounded is false.
+	 */
+	uint64_t share;
+
+	/* I/O is queued, so the demand is not known and the share is not bounded by it. */
+	bool unbounded;
 
 	/* List to queue the I/Os blocked to this bucket. */
 	bdev_io_tailq_t queued_io;
@@ -695,7 +730,7 @@ _global_token_bucket_refill(struct global_token_bucket *global_bucket,
 }
 
 static uint64_t local_token_bucket_refill(struct local_token_bucket *local_bucket,
-		uint64_t tokens_to_refill, uint64_t *grant_returned);
+		uint64_t tokens_to_refill, uint64_t cap, uint64_t *grant_returned);
 
 /* For threads other than the owning I/O thread, which must not touch queued_io. */
 static inline bool
@@ -793,6 +828,170 @@ local_token_bucket_update_idle(struct local_token_bucket *local_bucket, bool que
 }
 
 /*
+ * Estimate the tokens a local bucket spends in a refill period from what it
+ * took since the last refill. The estimate follows a rise at once, so a
+ * growing load gets its share from the next refill, and decays by a quarter
+ * of the difference per refill, so a short dip does not take the share away.
+ * A late refill decays it once for every period it covers. It does not decay
+ * while I/O is queued in the channel, because the local bucket then took what
+ * it got rather than what it needed, as during a stall of the refills or while
+ * another metric holds the I/O back.
+ */
+static void
+local_token_bucket_update_demand(struct local_token_bucket *local_bucket, bool queued,
+				 uint64_t num_refills)
+{
+	uint64_t taken, consumed, i;
+
+	taken = __atomic_load_n(&local_bucket->taken, __ATOMIC_RELAXED);
+	consumed = (taken - local_bucket->last_taken) / num_refills;
+	local_bucket->last_taken = taken;
+
+	if (consumed >= local_bucket->demand) {
+		local_bucket->demand = consumed;
+		return;
+	}
+
+	if (queued) {
+		return;
+	}
+
+	/* Decay once for every period the refill covers, as on-time refills would
+	 * have. Each step keeps three quarters of the difference, rounded down, so
+	 * the loop ends within 152 steps however large num_refills is.
+	 */
+	for (i = 0; i < num_refills && local_bucket->demand > consumed; i++) {
+		local_bucket->demand = consumed + (local_bucket->demand - consumed) * 3 / 4;
+	}
+}
+
+/*
+ * Share a refill among the local buckets that are not idle by their demand,
+ * in one round of water filling. A local bucket without I/O queued gets its
+ * estimated demand with a quarter of it and the minimum withdraw batch of
+ * headroom, but no more than an even share. The local buckets with I/O queued,
+ * whose demand is not known, split the rest evenly, and take turns at what
+ * does not split. The rest goes to the global bucket if no local bucket has
+ * I/O queued, and serves a demand that grows within a period. An I/O queued
+ * for another metric does not count, because it cannot spend this metric's
+ * tokens until the other metric lets it through. The estimate of its local
+ * bucket holds meanwhile, so it gets what it spent before.
+ *
+ * The grant of a local bucket without I/O queued is capped at its share of one
+ * period, so the part of the last share it did not spend, and the income of
+ * periods a late refill missed, go back to the global bucket, whose limits
+ * apply to them.
+ *
+ * \param global_bucket Global token bucket.
+ * \param tokens_to_refill Tokens to share.
+ * \param num_refills Number of refill periods the tokens are for.
+ * \param grant_returned Incremented by the grants the caps pushed out.
+ *
+ * \return the tokens to add to the global bucket.
+ */
+static uint64_t
+global_token_bucket_share_by_demand(struct global_token_bucket *global_bucket,
+				    uint64_t tokens_to_refill, uint64_t num_refills,
+				    uint64_t *grant_returned)
+{
+	struct local_token_bucket *local_bucket;
+	uint64_t fair_share, want, allotted, rest, level, remainder, share, to_global;
+	uint32_t num_unbounded, index, first;
+
+	assert(global_bucket->num_active_buckets > 0);
+	fair_share = tokens_to_refill / global_bucket->num_active_buckets;
+
+	allotted = 0;
+	num_unbounded = 0;
+	TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
+		if (local_token_bucket_is_idle(local_bucket)) {
+			continue;
+		}
+
+		local_bucket->unbounded = local_token_bucket_has_queued_io(local_bucket);
+		if (local_bucket->unbounded) {
+			num_unbounded++;
+			continue;
+		}
+
+		want = local_bucket->demand + local_bucket->demand / 4 +
+		       global_bucket->min_withdraw_batch_size;
+		local_bucket->share = spdk_min(want * num_refills, fair_share);
+		allotted += local_bucket->share;
+	}
+
+	rest = tokens_to_refill - allotted;
+	to_global = 0;
+	level = 0;
+	remainder = 0;
+	first = 0;
+	if (num_unbounded == 0) {
+		to_global = rest;
+	} else {
+		level = rest / num_unbounded;
+		remainder = rest % num_unbounded;
+		first = global_bucket->remainder_cursor % num_unbounded;
+		global_bucket->remainder_cursor = (first + remainder) % num_unbounded;
+	}
+
+	index = 0;
+	TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
+		if (local_token_bucket_is_idle(local_bucket)) {
+			continue;
+		}
+
+		if (local_bucket->unbounded) {
+			share = level;
+			/* Unbounded local buckets first..first + remainder - 1, wrapping. */
+			if ((index + num_unbounded - first) % num_unbounded < remainder) {
+				share++;
+			}
+			index++;
+		} else {
+			share = local_bucket->share;
+		}
+		to_global += local_token_bucket_refill(local_bucket, share, share / num_refills,
+						       grant_returned);
+	}
+
+	return to_global;
+}
+
+/*
+ * Share a refill evenly among the local buckets that are not idle. The grant
+ * of a local bucket is capped at per_core_guaranteed_refill, and what does not
+ * divide evenly goes to the global bucket.
+ *
+ * \param global_bucket Global token bucket.
+ * \param tokens_to_refill Tokens to share.
+ * \param grant_returned Incremented by the grants the caps pushed out.
+ *
+ * \return the tokens to add to the global bucket.
+ */
+static uint64_t
+global_token_bucket_share_evenly(struct global_token_bucket *global_bucket,
+				 uint64_t tokens_to_refill, uint64_t *grant_returned)
+{
+	struct local_token_bucket *local_bucket;
+	uint64_t fair_share, to_global, cap;
+
+	assert(global_bucket->num_active_buckets > 0);
+	fair_share = tokens_to_refill / global_bucket->num_active_buckets;
+	to_global = tokens_to_refill % global_bucket->num_active_buckets;
+
+	TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
+		if (local_token_bucket_is_idle(local_bucket)) {
+			continue;
+		}
+		cap = __atomic_load_n(&local_bucket->capacity, __ATOMIC_RELAXED);
+		to_global += local_token_bucket_refill(local_bucket, fair_share, cap,
+						       grant_returned);
+	}
+
+	return to_global;
+}
+
+/*
  * To ensure the average rate is maintained accurately even if the periodic timer is
  * delayed or missed, the refill function calculates elapsed_ticks by itself.
  * This allows it to calculate and the correct amount of tokens to compensate for
@@ -804,9 +1003,9 @@ static inline void
 global_token_bucket_refill(struct global_token_bucket *global_bucket)
 {
 	uint64_t elapsed_ticks, num_refills;
-	uint64_t tokens_to_refill, fair_share, to_global, grant_returned;
+	uint64_t tokens_to_refill, to_global, grant_returned;
 	struct local_token_bucket *local_bucket;
-	bool has_late_allowance, throttled, queued;
+	bool has_late_allowance, throttled, queued, share_by_demand;
 
 	assert(spdk_thread_is_app_thread(NULL));
 
@@ -830,6 +1029,7 @@ global_token_bucket_refill(struct global_token_bucket *global_bucket)
 	tokens_to_refill = global_bucket->income_per_refill * num_refills;
 
 	has_late_allowance = global_token_bucket_has_late_allowance(global_bucket);
+	share_by_demand = global_bucket->per_core_guaranteed_refill == 0;
 	throttled = false;
 	grant_returned = 0;
 	to_global = 0;
@@ -842,21 +1042,23 @@ global_token_bucket_refill(struct global_token_bucket *global_bucket)
 		throttled = throttled || queued;
 		to_global += local_token_bucket_update_idle(local_bucket, queued, num_refills,
 				&grant_returned);
+		if (share_by_demand) {
+			local_token_bucket_update_demand(local_bucket, queued, num_refills);
+		}
 	}
+
+	to_global += global_bucket->released;
+	grant_returned += global_bucket->released;
+	global_bucket->released = 0;
 
 	if (global_bucket->num_active_buckets == 0) {
 		to_global += tokens_to_refill;
+	} else if (share_by_demand) {
+		to_global += global_token_bucket_share_by_demand(global_bucket, tokens_to_refill,
+				num_refills, &grant_returned);
 	} else {
-		fair_share = tokens_to_refill / global_bucket->num_active_buckets;
-		to_global += tokens_to_refill % global_bucket->num_active_buckets;
-
-		TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
-			if (local_token_bucket_is_idle(local_bucket)) {
-				continue;
-			}
-			to_global += local_token_bucket_refill(local_bucket, fair_share,
-							       &grant_returned);
-		}
+		to_global += global_token_bucket_share_evenly(global_bucket, tokens_to_refill,
+				&grant_returned);
 	}
 	spdk_spin_unlock(&global_bucket->spinlock);
 
@@ -882,6 +1084,25 @@ token_bucket_reset(struct token_bucket *bucket)
 {
 	bucket->tokens = 0;
 	bucket->capacity = 0;
+}
+
+/*
+ * Grants and demand estimates are sized for the limit in place, so a new limit
+ * must not inherit them.
+ */
+static void
+global_token_bucket_reset_shares(struct global_token_bucket *global_bucket)
+{
+	struct local_token_bucket *local_bucket;
+
+	spdk_spin_lock(&global_bucket->spinlock);
+	TAILQ_FOREACH(local_bucket, &global_bucket->local_buckets, link) {
+		__atomic_store_n(&local_bucket->refill_grant, 0, __ATOMIC_RELAXED);
+		local_bucket->last_taken = __atomic_load_n(&local_bucket->taken, __ATOMIC_RELAXED);
+		local_bucket->demand = 0;
+	}
+	global_bucket->released = 0;
+	spdk_spin_unlock(&global_bucket->spinlock);
 }
 
 static void
@@ -944,6 +1165,10 @@ global_token_bucket_remove_local_bucket(struct global_token_bucket *global_bucke
 {
 	spdk_spin_lock(&global_bucket->spinlock);
 	TAILQ_REMOVE(&global_bucket->local_buckets, local_bucket, link);
+	/* Called on the thread of the channel, which owns tokens. */
+	global_bucket->released += __atomic_exchange_n(&local_bucket->refill_grant, 0,
+				   __ATOMIC_RELAXED) + local_bucket->tokens;
+	local_bucket->tokens = 0;
 	assert(global_bucket->num_local_buckets > 0);
 	global_bucket->num_local_buckets--;
 	if (!local_token_bucket_is_idle(local_bucket)) {
@@ -968,10 +1193,13 @@ global_token_bucket_remove_local_bucket(struct global_token_bucket *global_bucke
  * \param max_burst_rate Peak rate allowed during a burst (Relevant only for earned_burst mode).
  * \param max_burst_time_in_sec The maximum duration max_burst_rate can be sustained (Relevant
  *                              only for earned_burst mode).
- * \param refill_period_us Requested refill period in microseconds. A lower bound only.
+ * \param refill_period_us Requested refill period in microseconds. A lower bound only when
+ *                         per_core_guaranteed_refill is not 0.
  * \param per_core_guaranteed_refill Tokens every core is guaranteed from each refill, and so
  *                                   the most it can spend without reaching the shared pool.
  *                                   Multiplied by the core count to derive the refill period.
+ *                                   0 shares each refill by the demand of the cores instead,
+ *                                   and leaves the refill period at the requested one.
  */
 static int
 global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_rate,
@@ -998,11 +1226,8 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 
 	if (avg_rate == 0 || avg_rate == UINT64_MAX) {
 		global_token_bucket_reset(global_bucket);
+		global_token_bucket_reset_shares(global_bucket);
 		return 0;
-	}
-
-	if (per_core_guaranteed_refill == 0) {
-		return -EINVAL;
 	}
 
 	if (bdev_qos_metric_is_iops(global_bucket->metric)) {
@@ -1078,6 +1303,7 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 	 * the current one unchanged.
 	 */
 	global_bucket->mode = qos_mode;
+	global_token_bucket_reset_shares(global_bucket);
 
 	global_bucket->last_refill_ticks = g_qos_mgr.ticks;
 	global_bucket->late_allowance = 0;
@@ -1307,14 +1533,25 @@ global_token_bucket_info_json(struct global_token_bucket *global_bucket,
 	spdk_json_write_object_end(w);
 }
 
+/*
+ * Add a share of the refill to the grant of a local bucket.
+ *
+ * \param local_bucket Local token bucket.
+ * \param tokens_to_refill Share of the refill.
+ * \param cap The most the grant may hold, to prevent hoarding during idle
+ *            periods. Lifted while I/O is queued.
+ * \param grant_returned Incremented by the part of the previous grant the cap
+ *                       pushed out.
+ *
+ * \return the part of the grant that does not fit, to go to the global bucket.
+ */
 static uint64_t
 local_token_bucket_refill(struct local_token_bucket *local_bucket, uint64_t tokens_to_refill,
-			  uint64_t *grant_returned)
+			  uint64_t cap, uint64_t *grant_returned)
 {
 	uint64_t effective_cap, pushed_out, overflow;
 
-	/* Limit to prevent hoarding during idle periods. */
-	effective_cap = __atomic_load_n(&local_bucket->capacity, __ATOMIC_RELAXED);
+	effective_cap = cap;
 
 	if (local_token_bucket_has_queued_io(local_bucket)) {
 		/* Remove the capacity effectively to allow a starved local bucket to
@@ -1328,6 +1565,14 @@ local_token_bucket_refill(struct local_token_bucket *local_bucket, uint64_t toke
 				      &pushed_out);
 	*grant_returned += pushed_out;
 	return overflow;
+}
+
+/* Move tokens into the wallet. Called only on the thread of the channel. */
+static inline void
+local_token_bucket_take(struct local_token_bucket *local_bucket, uint64_t tokens)
+{
+	local_bucket->tokens += tokens;
+	__atomic_store_n(&local_bucket->taken, local_bucket->taken + tokens, __ATOMIC_RELAXED);
 }
 
 static inline void
@@ -1391,8 +1636,7 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 	to_claim = spdk_max(local_bucket->withdraw_batch_size, tokens_needed - local_bucket->tokens);
 	claimed = atomic_sub_floor(&local_bucket->refill_grant, to_claim);
 	if (claimed > 0) {
-		/* Transfer tokens. */
-		local_bucket->tokens += claimed;
+		local_token_bucket_take(local_bucket, claimed);
 
 		if (claimed == to_claim) {
 			/* Full claim: Apply Additive Increase. */
@@ -1413,8 +1657,7 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 	while (shortfall > 0) {
 		actual_withdrawn = global_token_bucket_withdraw(global_bucket, local_bucket->withdraw_batch_size);
 		if (actual_withdrawn > 0) {
-			/* Transfer tokens. */
-			local_bucket->tokens += actual_withdrawn;
+			local_token_bucket_take(local_bucket, actual_withdrawn);
 			/* Reduce shortfall. */
 			shortfall -= actual_withdrawn;
 
@@ -2467,12 +2710,12 @@ bdev_burst_qos_set_limit_json(struct spdk_bdev_qos *qos,
 	}
 
 	req.refill_period_us = 0;
+	/* Share each refill by the demand of the cores. */
+	req.per_core_guaranteed_refill = 0;
 	if (bdev_qos_metric_is_iops(req.qos_metric)) {
-		req.per_core_guaranteed_refill = BDEV_QOS_DEFAULT_PER_CORE_REFILL_IOS;
 		req.max_withdraw_batch_size = g_qos_opts.max_io_withdraw_batch_size;
 		req.additive_increase_step = g_qos_opts.io_additive_increase_step;
 	} else {
-		req.per_core_guaranteed_refill = BDEV_QOS_DEFAULT_PER_CORE_REFILL_BYTES;
 		req.max_withdraw_batch_size = g_qos_opts.max_byte_withdraw_batch_size;
 		req.additive_increase_step = g_qos_opts.byte_additive_increase_step;
 	}
