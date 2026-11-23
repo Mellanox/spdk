@@ -404,7 +404,14 @@ struct spdk_nvmf_rdma_qpair {
 
 	RB_ENTRY(spdk_nvmf_rdma_qpair)		node;
 
+	/* On poller->active_qpairs while the poll loop may have transport work for this
+	 * qpair: a send, read or write queue, or without an SRQ the incoming queue, may
+	 * be non-empty. On poller->dispatch_qpairs while queued_reqs may be non-empty.
+	 * Both are cleaned lazily by the poll loop.
+	 */
 	TAILQ_ENTRY(spdk_nvmf_rdma_qpair)	active_link;
+
+	TAILQ_ENTRY(spdk_nvmf_rdma_qpair)	dispatch_link;
 
 	STAILQ_ENTRY(spdk_nvmf_rdma_qpair)	recv_link;
 
@@ -473,7 +480,14 @@ struct spdk_nvmf_rdma_poller {
 
 	RB_HEAD(qpairs_tree, spdk_nvmf_rdma_qpair) qpairs;
 
+	/* Qpairs that may need transport work. With thousands of connections per
+	 * poller, walking every qpair on every poll costs more than the I/O itself, so
+	 * the poll loop visits only these.
+	 */
 	TAILQ_HEAD(, spdk_nvmf_rdma_qpair)	active_qpairs;
+
+	/* Qpairs that may have requests on queued_reqs, least recently dispatched first. */
+	TAILQ_HEAD(, spdk_nvmf_rdma_qpair)	dispatch_qpairs;
 
 	STAILQ_HEAD(, spdk_nvmf_rdma_qpair)	qpairs_pending_recv;
 
@@ -687,6 +701,23 @@ nvmf_rdma_dif_error_to_compl_status(uint8_t err_type) {
 	return result;
 }
 
+static inline void
+nvmf_rdma_qpair_set_active(struct spdk_nvmf_rdma_qpair *rqpair)
+{
+	if (TAILQ_ENTRY_NOT_ENQUEUED(rqpair, active_link)) {
+		TAILQ_INSERT_TAIL(&rqpair->poller->active_qpairs, rqpair, active_link);
+	}
+}
+
+/* Every insert into a per-qpair request queue goes through here so the poll loop
+ * can find the qpair without walking all of them. A macro because each queue head
+ * is its own anonymous type.
+ */
+#define nvmf_rdma_qpair_queue_pending(rqpair, queue, req) do {					\
+	STAILQ_INSERT_TAIL(&(rqpair)->queue, (req), state_link);				\
+	nvmf_rdma_qpair_set_active(rqpair);							\
+} while (0)
+
 static void
 nvmf_rdma_complete_request_with_status(struct spdk_nvmf_rdma_qpair *rqpair,
 				       struct spdk_nvmf_rdma_request *rdma_req,
@@ -699,7 +730,7 @@ nvmf_rdma_complete_request_with_status(struct spdk_nvmf_rdma_qpair *rqpair,
 	/* Ensure cid is correct in case the req is completed before IO is being executed */
 	req->rsp->nvme_cpl.sqid = 0;
 	req->rsp->nvme_cpl.cid = req->cmd->nvme_cmd.cid;
-	STAILQ_INSERT_TAIL(&rqpair->pending_rdma_send_queue, rdma_req, state_link);
+	nvmf_rdma_qpair_queue_pending(rqpair, pending_rdma_send_queue, rdma_req);
 	rdma_req->state = RDMA_REQUEST_STATE_READY_TO_COMPLETE_PENDING;
 }
 
@@ -1082,7 +1113,13 @@ nvmf_rdma_qpair_destroy(struct spdk_nvmf_rdma_qpair *rqpair)
 
 	if (rqpair->poller) {
 		RB_REMOVE(qpairs_tree, &rqpair->poller->qpairs, rqpair);
-		assert(TAILQ_ENTRY_NOT_ENQUEUED(rqpair, active_link));
+		/* Listed lazily, so a drained qpair can still be on these. */
+		if (TAILQ_ENTRY_ENQUEUED(rqpair, active_link)) {
+			TAILQ_REMOVE_CLEAR(&rqpair->poller->active_qpairs, rqpair, active_link);
+		}
+		if (TAILQ_ENTRY_ENQUEUED(rqpair, dispatch_link)) {
+			TAILQ_REMOVE_CLEAR(&rqpair->poller->dispatch_qpairs, rqpair, dispatch_link);
+		}
 
 		if (rqpair->srq != NULL && rqpair->resources != NULL) {
 			/* Drop all received but unprocessed commands for this queue and return them to SRQ */
@@ -2364,10 +2401,6 @@ _nvmf_rdma_request_free(struct spdk_nvmf_rdma_request *rdma_req,
 	rdma_req->state = RDMA_REQUEST_STATE_FREE;
 done:
 	rqpair->qpair.queue_depth--;
-	if (rqpair->qpair.queue_depth == 0) {
-		assert(TAILQ_ENTRY_ENQUEUED(rqpair, active_link));
-		TAILQ_REMOVE_CLEAR(&rqpair->poller->active_qpairs, rqpair, active_link);
-	}
 }
 
 static void
@@ -2867,7 +2900,7 @@ nvmf_rdma_memory_domain_transfer_data(struct spdk_memory_domain *dst_domain, voi
 		 * during RDMA_READ operation. Once transfer_in completes, bdev layer writes data to
 		 * the media */
 		assert(rdma_req->req.data_from_pool || rdma_req->req.use_memory_domain);
-		STAILQ_INSERT_TAIL(&rqpair->pending_rdma_read_queue, rdma_req, state_link);
+		nvmf_rdma_qpair_queue_pending(rqpair, pending_rdma_read_queue, rdma_req);
 		rdma_req->state = RDMA_REQUEST_STATE_DATA_TRANSFER_TO_CONTROLLER_PENDING;
 	} else {
 		/* Read IO: The callback is called when data from the bdev is in local buffers. UMR
@@ -2912,7 +2945,7 @@ nvmf_rdma_memory_domain_transfer_data(struct spdk_memory_domain *dst_domain, voi
 			_nvmf_rdma_request_free_data(rdma_req, last->next, rtransport->data_wr_pool);
 			last->next = NULL;
 			SPDK_DEBUGLOG(rdma, "req %p, lkey %u, transfer C2H\n", rdma_req, lkey);
-			STAILQ_INSERT_TAIL(&rqpair->pending_rdma_write_queue, rdma_req, state_link);
+			nvmf_rdma_qpair_queue_pending(rqpair, pending_rdma_write_queue, rdma_req);
 			rdma_req->state = RDMA_REQUEST_STATE_DATA_TRANSFER_TO_HOST_PENDING;
 		}
 	}
@@ -3021,6 +3054,9 @@ nvmf_rdma_request_queue_dispatch(struct spdk_nvmf_rdma_transport *rtransport,
 	}
 
 	STAILQ_INSERT_TAIL(&rqpair->queued_reqs, rdma_req, state_link);
+	if (TAILQ_ENTRY_NOT_ENQUEUED(rqpair, dispatch_link)) {
+		TAILQ_INSERT_TAIL(&rqpair->poller->dispatch_qpairs, rqpair, dispatch_link);
+	}
 	rdma_req->state = RDMA_REQUEST_STATE_READY_TO_DISPATCH;
 }
 
@@ -3272,7 +3308,7 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 			 */
 			if (rdma_req->req.xfer == SPDK_NVME_DATA_HOST_TO_CONTROLLER &&
 			    rdma_req->req.data_from_pool) {
-				STAILQ_INSERT_TAIL(&rqpair->pending_rdma_read_queue, rdma_req, state_link);
+				nvmf_rdma_qpair_queue_pending(rqpair, pending_rdma_read_queue, rdma_req);
 				rdma_req->state = RDMA_REQUEST_STATE_DATA_TRANSFER_TO_CONTROLLER_PENDING;
 				break;
 			}
@@ -3423,10 +3459,10 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 			nvmf_rdma_request_release_chunks(rdma_req);
 			if (rsp->status.sc == SPDK_NVME_SC_SUCCESS &&
 			    rdma_req->req.xfer == SPDK_NVME_DATA_CONTROLLER_TO_HOST) {
-				STAILQ_INSERT_TAIL(&rqpair->pending_rdma_write_queue, rdma_req, state_link);
+				nvmf_rdma_qpair_queue_pending(rqpair, pending_rdma_write_queue, rdma_req);
 				rdma_req->state = RDMA_REQUEST_STATE_DATA_TRANSFER_TO_HOST_PENDING;
 			} else {
-				STAILQ_INSERT_TAIL(&rqpair->pending_rdma_send_queue, rdma_req, state_link);
+				nvmf_rdma_qpair_queue_pending(rqpair, pending_rdma_send_queue, rdma_req);
 				rdma_req->state = RDMA_REQUEST_STATE_READY_TO_COMPLETE_PENDING;
 				if (rdma_req->req.bdev_io) {
 					spdk_bdev_free_io(rdma_req->req.bdev_io);
@@ -4657,8 +4693,9 @@ nvmf_rdma_recompute_chunk_budget(struct spdk_nvmf_rdma_transport *rtransport)
 }
 
 /* Both dispatch and qpair drain come through here, so the accounting exists
- * once. This can complete the request and take the qpair off active_qpairs, so
- * callers must not hold a TAILQ iterator over active_qpairs across it.
+ * once. This can complete the request and destroy the qpair, which takes it off
+ * active_qpairs and dispatch_qpairs, so callers must not hold a TAILQ iterator
+ * over either across it.
  */
 static inline void
 nvmf_rdma_dispatch_one(struct spdk_nvmf_rdma_transport *rtransport,
@@ -4670,14 +4707,16 @@ nvmf_rdma_dispatch_one(struct spdk_nvmf_rdma_transport *rtransport,
 	rdma_req->chunk_cost = cost;
 	rqpair->num_active_chunks += cost;
 	rqpair->poller->group->chunks_in_flight += cost;
-	/* active_qpairs doubles as the tie-break: selection scans from the head and
+	/* dispatch_qpairs doubles as the tie-break: selection scans from the head and
 	 * keeps the first of equal loads, so rotating this connection to the back
 	 * puts the least recently dispatched one in front. Do it before
-	 * nvmf_rdma_request_process(), which can complete the request and take the
-	 * qpair off the list.
+	 * nvmf_rdma_request_process(), which can complete the request and tear the
+	 * qpair down.
 	 */
-	TAILQ_REMOVE(&rqpair->poller->active_qpairs, rqpair, active_link);
-	TAILQ_INSERT_TAIL(&rqpair->poller->active_qpairs, rqpair, active_link);
+	if (TAILQ_ENTRY_ENQUEUED(rqpair, dispatch_link)) {
+		TAILQ_REMOVE(&rqpair->poller->dispatch_qpairs, rqpair, dispatch_link);
+		TAILQ_INSERT_TAIL(&rqpair->poller->dispatch_qpairs, rqpair, dispatch_link);
+	}
 	rdma_req->state = RDMA_REQUEST_STATE_READY_TO_EXECUTE;
 	nvmf_rdma_request_process(rtransport, rdma_req);
 }
@@ -4707,6 +4746,17 @@ nvmf_rdma_poll_group_process_pending(struct spdk_nvmf_rdma_transport *rtransport
 			break;
 		}
 	}
+}
+
+static inline bool
+nvmf_rdma_qpair_has_pending(struct spdk_nvmf_rdma_qpair *rqpair)
+{
+	/* With an SRQ the incoming queue belongs to the poller, which binds from it. */
+	return !STAILQ_EMPTY(&rqpair->pending_rdma_send_queue) ||
+	       !STAILQ_EMPTY(&rqpair->pending_rdma_read_queue) ||
+	       !STAILQ_EMPTY(&rqpair->pending_rdma_write_queue) ||
+	       (rqpair->srq == NULL && rqpair->resources != NULL &&
+		!STAILQ_EMPTY(&rqpair->resources->incoming_queue));
 }
 
 static void
@@ -4833,7 +4883,7 @@ static inline void
 nvmf_rdma_poll_group_dispatch_queued(struct spdk_nvmf_rdma_transport *rtransport,
 				     struct spdk_nvmf_rdma_poll_group *rgroup)
 {
-	struct spdk_nvmf_rdma_qpair	*rqpair, *best;
+	struct spdk_nvmf_rdma_qpair	*rqpair, *qtmp, *best;
 	struct spdk_nvmf_rdma_request	*rdma_req;
 	struct spdk_nvmf_rdma_poller	*rpoller;
 	uint32_t			cost, budget;
@@ -4843,9 +4893,11 @@ nvmf_rdma_poll_group_dispatch_queued(struct spdk_nvmf_rdma_transport *rtransport
 	for (;;) {
 		best = NULL;
 		TAILQ_FOREACH(rpoller, &rgroup->pollers, link) {
-			TAILQ_FOREACH(rqpair, &rpoller->active_qpairs, active_link) {
+			TAILQ_FOREACH_SAFE(rqpair, &rpoller->dispatch_qpairs, dispatch_link, qtmp) {
 				rdma_req = STAILQ_FIRST(&rqpair->queued_reqs);
 				if (rdma_req == NULL) {
+					/* Emptied since it was listed, e.g. by dispatch or abort. */
+					TAILQ_REMOVE_CLEAR(&rpoller->dispatch_qpairs, rqpair, dispatch_link);
 					continue;
 				}
 				if (best == NULL || rqpair->num_active_chunks < best->num_active_chunks) {
@@ -4887,6 +4939,15 @@ nvmf_rdma_poller_process_pending_qpairs(struct spdk_nvmf_rdma_transport *rtransp
 	struct spdk_nvmf_rdma_qpair *rqpair, *tmp;
 
 	TAILQ_FOREACH_SAFE(rqpair, &rpoller->active_qpairs, active_link, tmp) {
+		/* Unlink a qpair that went idle on an earlier poll before processing it,
+		 * never after: completing its last request can disconnect and destroy it
+		 * synchronously, which also unlinks it. Anything still queued is retried
+		 * on the next poll, and the next insert puts the qpair back.
+		 */
+		if (!nvmf_rdma_qpair_has_pending(rqpair)) {
+			TAILQ_REMOVE_CLEAR(&rpoller->active_qpairs, rqpair, active_link);
+			continue;
+		}
 		nvmf_rdma_qpair_process_pending(rtransport, rqpair, false);
 	}
 }
@@ -5499,6 +5560,7 @@ nvmf_rdma_poller_create(struct spdk_nvmf_rdma_transport *rtransport,
 	STAILQ_INIT(&poller->qpairs_pending_send);
 	STAILQ_INIT(&poller->qpairs_pending_recv);
 	TAILQ_INIT(&poller->active_qpairs);
+	TAILQ_INIT(&poller->dispatch_qpairs);
 
 	TAILQ_INSERT_TAIL(&rgroup->pollers, poller, link);
 	SPDK_DEBUGLOG(rdma, "Create poller %p on device %p in poll group %p.\n", poller, device, rgroup);
@@ -6419,9 +6481,9 @@ nvmf_rdma_poller_poll(struct spdk_nvmf_rdma_transport *rtransport,
 			rdma_recv->receive_tsc = poll_tsc;
 			rpoller->stat.requests++;
 			STAILQ_INSERT_TAIL(&rqpair->resources->incoming_queue, rdma_recv, link);
-			if (rqpair->qpair.queue_depth == 0) {
-				assert(TAILQ_ENTRY_NOT_ENQUEUED(rqpair, active_link));
-				TAILQ_INSERT_TAIL(&rpoller->active_qpairs, rqpair, active_link);
+			if (rqpair->srq == NULL) {
+				/* Without an SRQ the poll loop binds from each qpair's own queue. */
+				nvmf_rdma_qpair_set_active(rqpair);
 			}
 			rqpair->qpair.queue_depth++;
 			break;

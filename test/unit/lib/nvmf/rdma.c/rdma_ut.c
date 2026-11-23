@@ -56,9 +56,25 @@ DEFINE_STUB(spdk_rdma_provider_cq_create, struct spdk_rdma_provider_cq *,
 	    NULL);
 DEFINE_STUB_V(spdk_rdma_provider_cq_destroy, (struct spdk_rdma_provider_cq *cq));
 DEFINE_STUB(spdk_rdma_provider_cq_resize, int, (struct spdk_rdma_provider_cq *cq, int cqe), 0);
-DEFINE_STUB(spdk_rdma_provider_cq_poll, int, (struct spdk_rdma_provider_cq *rdma_cq,
-		int num_entries,
-		struct ibv_wc *wc), 0);
+/* Reports no completions unless a test sets g_ut_cq_reaped, in which case the next
+ * poll returns the one completion in g_ut_wc. */
+static struct ibv_wc g_ut_wc;
+static int g_ut_cq_reaped;
+
+int
+spdk_rdma_provider_cq_poll(struct spdk_rdma_provider_cq *rdma_cq, int num_entries,
+			   struct ibv_wc *wc)
+{
+	int reaped = g_ut_cq_reaped ? 1 : 0;
+
+	if (reaped != 0 && num_entries > 0) {
+		memcpy(wc, &g_ut_wc, sizeof(*wc));
+	}
+	g_ut_cq_reaped = 0;
+
+	return reaped;
+}
+
 DEFINE_STUB_V(spdk_rdma_provider_memory_key_get_ref, (void *mkey));
 DEFINE_STUB_V(spdk_rdma_provider_memory_key_put_ref, (void *mkey));
 DEFINE_STUB(spdk_mempool_lookup, struct spdk_mempool *, (const char *name), NULL);
@@ -674,6 +690,8 @@ poller_reset(struct spdk_nvmf_rdma_poller *poller,
 	memset(poller, 0, sizeof(*poller));
 	STAILQ_INIT(&poller->qpairs_pending_recv);
 	STAILQ_INIT(&poller->qpairs_pending_send);
+	TAILQ_INIT(&poller->active_qpairs);
+	TAILQ_INIT(&poller->dispatch_qpairs);
 	poller->group = group;
 }
 
@@ -1019,7 +1037,7 @@ test_nvmf_rdma_request_accel_task_failure(void)
  * Once a single request costs the whole budget the poll group serialises, and
  * every connection is back at zero chunks by the next arbitration. The
  * least-loaded pick has nothing to separate them, so without a rotation the
- * earliest entry in active_qpairs wins every time and its peers never run.
+ * earliest entry in dispatch_qpairs wins every time and its peers never run.
  */
 static void
 test_nvmf_rdma_dispatch_rotates_on_tie(void)
@@ -1061,7 +1079,7 @@ test_nvmf_rdma_dispatch_rotates_on_tie(void)
 	for (i = 0; i < 3; i++) {
 		qpair_reset(&rqpair[i], &poller, &device, &resources, &rtransport.transport);
 		STAILQ_INIT(&rqpair[i].queued_reqs);
-		TAILQ_INSERT_TAIL(&poller.active_qpairs, &rqpair[i], active_link);
+		TAILQ_INSERT_TAIL(&poller.dispatch_qpairs, &rqpair[i], dispatch_link);
 		for (j = 0; j < 2; j++) {
 			rdma_recv[i][j] = create_recv(&rqpair[i], SPDK_NVME_OPC_READ);
 			rdma_req[i][j] = create_req(&rqpair[i], rdma_recv[i][j]);
@@ -1152,7 +1170,6 @@ test_nvmf_rdma_dispatch_released_at_executed(void)
 	TAILQ_INSERT_TAIL(&group.pollers, &poller, link);
 	qpair_reset(&rqpair, &poller, &device, &resources, &rtransport.transport);
 	STAILQ_INIT(&rqpair.queued_reqs);
-	TAILQ_INSERT_TAIL(&poller.active_qpairs, &rqpair, active_link);
 
 	rtransport.transport.opts = g_rdma_ut_transport_opts;
 	rtransport.transport.opts.enforce_memory_domain_transfer = true;
@@ -1176,6 +1193,7 @@ test_nvmf_rdma_dispatch_released_at_executed(void)
 		req[i]->state = RDMA_REQUEST_STATE_READY_TO_DISPATCH;
 		STAILQ_INSERT_TAIL(&rqpair.queued_reqs, req[i], state_link);
 	}
+	TAILQ_INSERT_TAIL(&poller.dispatch_qpairs, &rqpair, dispatch_link);
 	rqpair.current_recv_depth = 2;
 	rqpair.qpair.queue_depth = 2;
 
@@ -1289,7 +1307,6 @@ test_nvmf_rdma_dispatch_queued_on_inactive_qpair(void)
 	TAILQ_INIT(&poller.active_qpairs);
 	TAILQ_INSERT_TAIL(&group.pollers, &poller, link);
 	qpair_reset(&rqpair, &poller, &device, &resources, &rtransport.transport);
-	TAILQ_INSERT_TAIL(&poller.active_qpairs, &rqpair, active_link);
 
 	rtransport.transport.opts = g_rdma_ut_transport_opts;
 	rtransport.data_wr_pool = spdk_mempool_create("test_inactive_pool", 128,
@@ -1379,7 +1396,6 @@ test_nvmf_rdma_reject_fused_with_domain_transfer(void)
 	TAILQ_INIT(&poller.active_qpairs);
 	TAILQ_INSERT_TAIL(&group.pollers, &poller, link);
 	qpair_reset(&rqpair, &poller, &device, &resources, &rtransport.transport);
-	TAILQ_INSERT_TAIL(&poller.active_qpairs, &rqpair, active_link);
 
 	rtransport.transport.opts = g_rdma_ut_transport_opts;
 	rtransport.data_wr_pool = spdk_mempool_create("test_reject_fused_pool", 128,
@@ -1417,7 +1433,6 @@ test_nvmf_rdma_reject_fused_with_domain_transfer(void)
 	free_req(req);
 
 	/* Without domain transfer on the namespace it's paired as usual. */
-	TAILQ_INSERT_TAIL(&poller.active_qpairs, &rqpair, active_link);
 	ns.memory_domain_support[SPDK_DMA_DEVICE_TYPE_RDMA].domain_transfer_supported = false;
 	recv = create_recv(&rqpair, SPDK_NVME_OPC_COMPARE);
 	req = create_req(&rqpair, recv);
@@ -1438,6 +1453,298 @@ test_nvmf_rdma_reject_fused_with_domain_transfer(void)
 	free_recv(recv);
 	free_req(req);
 	spdk_mempool_free(rtransport.data_wr_pool);
+}
+
+static int
+active_qpairs_count(struct spdk_nvmf_rdma_poller *poller)
+{
+	struct spdk_nvmf_rdma_qpair *rqpair;
+	int count = 0;
+
+	TAILQ_FOREACH(rqpair, &poller->active_qpairs, active_link) {
+		count++;
+	}
+
+	return count;
+}
+
+/*
+ * The poll loop only visits poller->active_qpairs, so every insert into one of a
+ * qpair's pending queues has to list it there, and exactly once. Unlinking is
+ * lazy: the visit that empties a qpair leaves it listed, because completing its
+ * last request can destroy it, and a later visit drops it.
+ */
+static void
+test_nvmf_rdma_active_qpair_tracking(void)
+{
+	struct spdk_nvmf_rdma_transport rtransport = {};
+	struct spdk_nvmf_transport_ops ops = {};
+	struct spdk_nvmf_rdma_poll_group group = {};
+	struct spdk_nvmf_rdma_poller poller = {};
+	struct spdk_nvmf_rdma_device device = {};
+	struct spdk_nvmf_rdma_resources resources = {};
+	struct spdk_nvmf_rdma_qpair rqpair = {}, idle = {};
+	struct spdk_nvmf_rdma_recv *recv[2];
+	struct spdk_nvmf_rdma_request *req[2];
+	struct spdk_iobuf_channel ch = {};
+	int i;
+
+	group.group.buf_cache = &ch;
+	STAILQ_INIT(&group.group.pending_buf_queue);
+	TAILQ_INIT(&group.pollers);
+	poller_reset(&poller, &group);
+	TAILQ_INSERT_TAIL(&group.pollers, &poller, link);
+	qpair_reset(&rqpair, &poller, &device, &resources, &rtransport.transport);
+	qpair_reset(&idle, &poller, &device, &resources, &rtransport.transport);
+
+	rtransport.transport.opts = g_rdma_ut_transport_opts;
+	rtransport.transport.ops = &ops;
+
+	/* The stubs report every work request as the first one queued, which would put
+	 * the same qpair on the poller's send and recv lists more than once. */
+	MOCK_SET(spdk_rdma_provider_qp_queue_send_wrs, false);
+	MOCK_SET(spdk_rdma_provider_qp_queue_recv_wrs, false);
+
+	for (i = 0; i < 2; i++) {
+		recv[i] = create_recv(&rqpair, SPDK_NVME_OPC_READ);
+		req[i] = create_req(&rqpair, recv[i]);
+	}
+	rqpair.current_recv_depth = 2;
+	rqpair.qpair.queue_depth = 2;
+
+	CU_ASSERT(TAILQ_EMPTY(&poller.active_qpairs));
+
+	/* An idle qpair left over from an earlier poll is listed ahead of the qpair that
+	 * has work, so a walk that stopped at its unlink would never reach that one. */
+	nvmf_rdma_qpair_set_active(&idle);
+
+	/* Queueing a response lists the qpair, behind the idle one. */
+	nvmf_rdma_complete_request_with_status(&rqpair, req[0], SPDK_NVME_SCT_GENERIC,
+					       SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
+	CU_ASSERT(req[0]->state == RDMA_REQUEST_STATE_READY_TO_COMPLETE_PENDING);
+	CU_ASSERT(TAILQ_FIRST(&poller.active_qpairs) == &idle);
+	CU_ASSERT(TAILQ_NEXT(&idle, active_link) == &rqpair);
+
+	/* A second one doesn't list it again. */
+	nvmf_rdma_complete_request_with_status(&rqpair, req[1], SPDK_NVME_SCT_GENERIC,
+					       SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
+	CU_ASSERT(active_qpairs_count(&poller) == 2);
+	CU_ASSERT(TAILQ_NEXT(&rqpair, active_link) == NULL);
+
+	/* The idle qpair is dropped, and the one behind it is still processed. Out of
+	 * send credits, so the responses stay queued. */
+	rqpair.current_send_depth = rqpair.max_send_depth;
+	nvmf_rdma_poller_process_pending_qpairs(&rtransport, &poller);
+	CU_ASSERT(TAILQ_ENTRY_NOT_ENQUEUED(&idle, active_link));
+	CU_ASSERT(poller.stat.pending_rdma_send == 1);
+	CU_ASSERT(STAILQ_FIRST(&rqpair.pending_rdma_send_queue) == req[0]);
+	CU_ASSERT(TAILQ_FIRST(&poller.active_qpairs) == &rqpair);
+
+	/* With credits back both responses go out, but the visit that empties the
+	 * queue leaves the qpair listed. */
+	rqpair.current_send_depth = 0;
+	nvmf_rdma_poller_process_pending_qpairs(&rtransport, &poller);
+	CU_ASSERT(req[0]->state == RDMA_REQUEST_STATE_COMPLETING);
+	CU_ASSERT(req[1]->state == RDMA_REQUEST_STATE_COMPLETING);
+	CU_ASSERT(STAILQ_EMPTY(&rqpair.pending_rdma_send_queue));
+	CU_ASSERT(TAILQ_FIRST(&poller.active_qpairs) == &rqpair);
+
+	nvmf_rdma_poller_process_pending_qpairs(&rtransport, &poller);
+	CU_ASSERT(TAILQ_EMPTY(&poller.active_qpairs));
+	CU_ASSERT(TAILQ_ENTRY_NOT_ENQUEUED(&rqpair, active_link));
+
+	for (i = 0; i < 2; i++) {
+		free_recv(recv[i]);
+		free_req(req[i]);
+	}
+	MOCK_CLEAR(spdk_rdma_provider_qp_queue_send_wrs);
+	MOCK_CLEAR(spdk_rdma_provider_qp_queue_recv_wrs);
+}
+
+/*
+ * Without a shared receive queue nvmf_rdma_poller_bind_requests() reaches a
+ * received command through active_qpairs, so a non-empty incoming queue has to
+ * keep the qpair listed even though none of its request queues hold anything.
+ * With an SRQ the poller binds from its own resources instead.
+ */
+static void
+test_nvmf_rdma_active_qpair_incoming(void)
+{
+	struct spdk_nvmf_rdma_transport rtransport = {};
+	struct spdk_nvmf_transport_ops ops = {};
+	struct spdk_nvmf_rdma_poll_group group = {};
+	struct spdk_nvmf_rdma_poller poller = {};
+	struct spdk_nvmf_rdma_device device = {};
+	struct spdk_nvmf_rdma_resources resources = {};
+	struct spdk_nvmf_rdma_qpair rqpair = {};
+	struct spdk_nvmf_rdma_recv *recv;
+	struct spdk_iobuf_channel ch = {};
+
+	group.group.buf_cache = &ch;
+	STAILQ_INIT(&group.group.pending_buf_queue);
+	TAILQ_INIT(&group.pollers);
+	poller_reset(&poller, &group);
+	TAILQ_INSERT_TAIL(&group.pollers, &poller, link);
+	qpair_reset(&rqpair, &poller, &device, &resources, &rtransport.transport);
+	STAILQ_INIT(&resources.incoming_queue);
+
+	rtransport.transport.opts = g_rdma_ut_transport_opts;
+	rtransport.transport.ops = &ops;
+
+	recv = create_recv(&rqpair, SPDK_NVME_OPC_READ);
+	STAILQ_INSERT_TAIL(&resources.incoming_queue, recv, link);
+	nvmf_rdma_qpair_set_active(&rqpair);
+
+	/* Nothing to process, but the command still needs binding. */
+	nvmf_rdma_poller_process_pending_qpairs(&rtransport, &poller);
+	CU_ASSERT(TAILQ_FIRST(&poller.active_qpairs) == &rqpair);
+
+	/* Bound, so the next visit drops the qpair. */
+	STAILQ_REMOVE_HEAD(&resources.incoming_queue, link);
+	nvmf_rdma_poller_process_pending_qpairs(&rtransport, &poller);
+	CU_ASSERT(TAILQ_EMPTY(&poller.active_qpairs));
+
+	/* The same command on an SRQ belongs to the poller's resources. */
+	STAILQ_INSERT_TAIL(&resources.incoming_queue, recv, link);
+	rqpair.srq = (struct spdk_rdma_provider_srq *)0xFEEDBEEF;
+	nvmf_rdma_qpair_set_active(&rqpair);
+	nvmf_rdma_poller_process_pending_qpairs(&rtransport, &poller);
+	CU_ASSERT(TAILQ_EMPTY(&poller.active_qpairs));
+
+	STAILQ_REMOVE_HEAD(&resources.incoming_queue, link);
+	free_recv(recv);
+}
+
+/*
+ * nvmf_rdma_qpair_destroy() frees the qpair, and the poll loop only drops idle
+ * qpairs from the lists lazily, so a qpair that is still listed has to be
+ * unlinked here or the poller is left with a pointer to freed memory.
+ */
+static void
+test_nvmf_rdma_qpair_destroy_unlinks(void)
+{
+	struct spdk_nvmf_rdma_transport rtransport = {};
+	struct spdk_nvmf_rdma_poll_group group = {};
+	struct spdk_nvmf_rdma_poller poller = {};
+	struct spdk_nvmf_rdma_device device = {};
+	struct spdk_nvmf_rdma_qpair *rqpair, *unlisted, other = {}, find = {};
+
+	TAILQ_INIT(&group.pollers);
+	poller_reset(&poller, &group);
+	TAILQ_INSERT_TAIL(&group.pollers, &poller, link);
+
+	/* nvmf_rdma_qpair_destroy() frees them. */
+	rqpair = calloc(1, sizeof(*rqpair));
+	unlisted = calloc(1, sizeof(*unlisted));
+	SPDK_CU_ASSERT_FATAL(rqpair != NULL);
+	SPDK_CU_ASSERT_FATAL(unlisted != NULL);
+	qpair_reset(rqpair, &poller, &device, NULL, &rtransport.transport);
+	qpair_reset(unlisted, &poller, &device, NULL, &rtransport.transport);
+	qpair_reset(&other, &poller, &device, NULL, &rtransport.transport);
+	rqpair->qp_num = 1;
+	unlisted->qp_num = 2;
+	other.qp_num = 3;
+	RB_INSERT(qpairs_tree, &poller.qpairs, rqpair);
+	RB_INSERT(qpairs_tree, &poller.qpairs, unlisted);
+	RB_INSERT(qpairs_tree, &poller.qpairs, &other);
+
+	/* Another qpair is listed ahead of the one being destroyed, so a broken
+	 * unlink shows in its links. */
+	nvmf_rdma_qpair_set_active(&other);
+	TAILQ_INSERT_TAIL(&poller.dispatch_qpairs, &other, dispatch_link);
+	nvmf_rdma_qpair_set_active(rqpair);
+	TAILQ_INSERT_TAIL(&poller.dispatch_qpairs, rqpair, dispatch_link);
+
+	nvmf_rdma_qpair_destroy(rqpair);
+
+	CU_ASSERT(TAILQ_FIRST(&poller.active_qpairs) == &other);
+	CU_ASSERT(TAILQ_NEXT(&other, active_link) == NULL);
+	CU_ASSERT(TAILQ_FIRST(&poller.dispatch_qpairs) == &other);
+	CU_ASSERT(TAILQ_NEXT(&other, dispatch_link) == NULL);
+	find.qp_num = 1;
+	CU_ASSERT(RB_FIND(qpairs_tree, &poller.qpairs, &find) == NULL);
+
+	/* One that was never queued is on no list and has nothing to unlink. */
+	nvmf_rdma_qpair_destroy(unlisted);
+
+	CU_ASSERT(TAILQ_FIRST(&poller.active_qpairs) == &other);
+	CU_ASSERT(TAILQ_NEXT(&other, active_link) == NULL);
+	CU_ASSERT(TAILQ_FIRST(&poller.dispatch_qpairs) == &other);
+	find.qp_num = 2;
+	CU_ASSERT(RB_FIND(qpairs_tree, &poller.qpairs, &find) == NULL);
+}
+
+/*
+ * Without an SRQ nvmf_rdma_poller_poll() lists a qpair that received a command,
+ * because the poll loop binds it from the qpair's own incoming queue. With an SRQ
+ * the poller binds from its own resources, so the qpair is not kept listed. (A
+ * qpair listed by mistake there is dropped again by the same poll, so only its
+ * cost would show, not this state.)
+ */
+static void
+test_nvmf_rdma_poller_poll_receive(void)
+{
+	struct spdk_nvmf_rdma_transport rtransport = {};
+	struct spdk_nvmf_transport_ops ops = {};
+	struct spdk_nvmf_rdma_poll_group group = {};
+	struct spdk_nvmf_rdma_poller poller = {};
+	struct spdk_nvmf_rdma_device device = {};
+	struct spdk_nvmf_rdma_resources resources = {};
+	struct spdk_nvmf_rdma_qpair rqpair = {};
+	struct spdk_nvmf_rdma_recv *recv;
+	struct spdk_iobuf_channel ch = {};
+	int rc;
+
+	group.group.buf_cache = &ch;
+	STAILQ_INIT(&group.group.pending_buf_queue);
+	TAILQ_INIT(&group.pollers);
+	poller_reset(&poller, &group);
+	TAILQ_INSERT_TAIL(&group.pollers, &poller, link);
+	qpair_reset(&rqpair, &poller, &device, &resources, &rtransport.transport);
+	STAILQ_INIT(&resources.incoming_queue);
+	STAILQ_INIT(&resources.free_queue);
+	rqpair.qp_num = 7;
+	rqpair.max_queue_depth = 16;
+	RB_INSERT(qpairs_tree, &poller.qpairs, &rqpair);
+
+	rtransport.transport.opts = g_rdma_ut_transport_opts;
+	rtransport.transport.ops = &ops;
+
+	recv = create_recv(&rqpair, SPDK_NVME_OPC_READ);
+	recv->rdma_wr.type = RDMA_WR_TYPE_RECV;
+	g_ut_wc.wr_id = (uintptr_t)&recv->rdma_wr;
+	g_ut_wc.opcode = IBV_WC_RECV;
+	g_ut_wc.status = IBV_WC_SUCCESS;
+	g_ut_wc.qp_num = rqpair.qp_num;
+
+	/* Without an SRQ. There is no free request to bind it to, so it stays queued
+	 * and the qpair stays listed for the next poll. */
+	g_ut_cq_reaped = 1;
+	rc = nvmf_rdma_poller_poll(&rtransport, &poller);
+	CU_ASSERT(rc >= 0);
+	CU_ASSERT(STAILQ_FIRST(&resources.incoming_queue) == recv);
+	CU_ASSERT(rqpair.qpair.queue_depth == 1);
+	CU_ASSERT(TAILQ_FIRST(&poller.active_qpairs) == &rqpair);
+	CU_ASSERT(TAILQ_NEXT(&rqpair, active_link) == NULL);
+
+	/* With an SRQ the same completion does not leave the qpair listed. */
+	STAILQ_REMOVE_HEAD(&resources.incoming_queue, link);
+	if (TAILQ_ENTRY_ENQUEUED(&rqpair, active_link)) {
+		TAILQ_REMOVE_CLEAR(&poller.active_qpairs, &rqpair, active_link);
+	}
+	rqpair.srq = (struct spdk_rdma_provider_srq *)0xFEEDBEEF;
+	poller.srq = rqpair.srq;
+	poller.resources = &resources;
+
+	g_ut_cq_reaped = 1;
+	rc = nvmf_rdma_poller_poll(&rtransport, &poller);
+	CU_ASSERT(rc >= 0);
+	CU_ASSERT(STAILQ_FIRST(&resources.incoming_queue) == recv);
+	CU_ASSERT(rqpair.qpair.queue_depth == 2);
+	CU_ASSERT(TAILQ_EMPTY(&poller.active_qpairs));
+
+	STAILQ_REMOVE_HEAD(&resources.incoming_queue, link);
+	free_recv(recv);
 }
 
 #define TEST_GROUPS_COUNT 5
@@ -2528,6 +2835,10 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_nvmf_rdma_recompute_chunk_budget);
 	CU_ADD_TEST(suite, test_nvmf_rdma_dispatch_queued_on_inactive_qpair);
 	CU_ADD_TEST(suite, test_nvmf_rdma_reject_fused_with_domain_transfer);
+	CU_ADD_TEST(suite, test_nvmf_rdma_active_qpair_tracking);
+	CU_ADD_TEST(suite, test_nvmf_rdma_active_qpair_incoming);
+	CU_ADD_TEST(suite, test_nvmf_rdma_qpair_destroy_unlinks);
+	CU_ADD_TEST(suite, test_nvmf_rdma_poller_poll_receive);
 	CU_ADD_TEST(suite, test_nvmf_rdma_get_optimal_poll_group);
 	CU_ADD_TEST(suite, test_nvmf_rdma_get_optimal_poll_group_multi_iface);
 	CU_ADD_TEST(suite, test_spdk_nvmf_rdma_request_parse_sgl_with_md);
