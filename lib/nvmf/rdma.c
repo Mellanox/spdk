@@ -4687,10 +4687,32 @@ static inline void nvmf_rdma_poller_bind_incoming(struct spdk_nvmf_rdma_transpor
 		struct spdk_nvmf_rdma_resources *resources);
 
 static void
+nvmf_rdma_poll_group_process_pending(struct spdk_nvmf_rdma_transport *rtransport,
+				     struct spdk_nvmf_rdma_poll_group *rgroup, bool drain)
+{
+	struct spdk_nvmf_request *req, *tmp;
+	struct spdk_nvmf_rdma_request	*rdma_req, *req_tmp;
+
+	/* Requests waiting on memory buffers. */
+	STAILQ_FOREACH_SAFE(req, &rgroup->group.pending_buf_queue, buf_link, tmp) {
+		rdma_req = SPDK_CONTAINEROF(req, struct spdk_nvmf_rdma_request, req);
+		if (nvmf_rdma_request_process(rtransport, rdma_req) == false && drain == false) {
+			break;
+		}
+	}
+
+	/* Requests waiting on accel tasks. */
+	STAILQ_FOREACH_SAFE(rdma_req, &rgroup->pending_accel_queue, state_link, req_tmp) {
+		if (nvmf_rdma_request_process(rtransport, rdma_req) == false && drain == false) {
+			break;
+		}
+	}
+}
+
+static void
 nvmf_rdma_qpair_process_pending(struct spdk_nvmf_rdma_transport *rtransport,
 				struct spdk_nvmf_rdma_qpair *rqpair, bool drain)
 {
-	struct spdk_nvmf_request *req, *tmp;
 	struct spdk_nvmf_rdma_request	*rdma_req, *req_tmp;
 
 	/* First process requests which are waiting for response to be sent */
@@ -4720,19 +4742,11 @@ nvmf_rdma_qpair_process_pending(struct spdk_nvmf_rdma_transport *rtransport,
 		}
 	}
 
-	/* Then we handle request waiting on memory buffers. */
-	STAILQ_FOREACH_SAFE(req, &rqpair->poller->group->group.pending_buf_queue, buf_link, tmp) {
-		rdma_req = SPDK_CONTAINEROF(req, struct spdk_nvmf_rdma_request, req);
-		if (nvmf_rdma_request_process(rtransport, rdma_req) == false && drain == false) {
-			break;
-		}
-	}
-
-	/* Then we handle request waiting on accel tasks. */
-	STAILQ_FOREACH_SAFE(rdma_req, &rqpair->poller->group->pending_accel_queue, state_link, req_tmp) {
-		if (nvmf_rdma_request_process(rtransport, rdma_req) == false && drain == false) {
-			break;
-		}
+	/* The poll loop handles the group queues once; only a drain, which must not
+	 * leave this qpair's requests behind in them, does it here.
+	 */
+	if (drain) {
+		nvmf_rdma_poll_group_process_pending(rtransport, rqpair->poller->group, true);
 	}
 
 	/* The qpair is going away, so flush its queue and ignore the limit. Bind
@@ -6622,7 +6636,22 @@ nvmf_rdma_poll_group_poll(struct spdk_nvmf_transport_poll_group *group)
 		count += rc;
 	}
 
+	/* The group's queues are shared by all pollers, so walk them once, after the
+	 * pollers have reaped completions and processed their qpairs' queues: that is
+	 * where the buffers these requests wait for are released.
+	 */
+	nvmf_rdma_poll_group_process_pending(rtransport, rgroup, false);
+
 	nvmf_rdma_poll_group_dispatch_queued(rtransport, rgroup);
+
+	/* The two passes above queue work requests after the pollers flushed at the end of
+	 * their own poll, so flush the pollers again; otherwise these would wait for the
+	 * next poll. A flush costs nothing for a poller that has nothing to post.
+	 */
+	TAILQ_FOREACH_SAFE(rpoller, &rgroup->pollers, link, tmp) {
+		_poller_submit_recvs(rtransport, rpoller);
+		_poller_submit_sends(rtransport, rpoller);
+	}
 
 	return rc2 ? rc2 : count;
 }
