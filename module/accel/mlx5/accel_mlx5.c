@@ -4561,14 +4561,14 @@ accel_mlx5_dev_ctx_init(struct accel_mlx5_dev_ctx *dev_ctx, struct ibv_context *
 			SPDK_ERRLOG("Failed to create crypto mkeys pool, rc %d, dev %s\n", rc, dev->device->name);
 			return rc;
 		}
-		if (g_accel_mlx5.attr.umr_memory_buffer) {
-			rc = accel_mlx5_umr_mb_create(dev_ctx);
-			if (rc) {
-				SPDK_ERRLOG("Failed to create UMR MB pool, rc %d, dev %s\n", rc, dev->device->name);
-				return rc;
-			}
-		}
 		dev_ctx->crypto_mkeys = true;
+	}
+	if (g_accel_mlx5.attr.umr_memory_buffer) {
+		rc = accel_mlx5_umr_mb_create(dev_ctx);
+		if (rc) {
+			SPDK_ERRLOG("Failed to create UMR MB pool, rc %d, dev %s\n", rc, dev->device->name);
+			return rc;
+		}
 	}
 	if (g_accel_mlx5.crc32c_supported) {
 		rc = accel_mlx5_mkeys_create(pd, g_accel_mlx5.attr.num_requests,
