@@ -1077,6 +1077,25 @@ local_token_bucket_refill(struct local_token_bucket *local_bucket, uint64_t toke
 	return atomic_add_capped(&local_bucket->refill_grant, tokens_to_refill, effective_cap);
 }
 
+static inline void
+local_token_bucket_increase_batch(struct local_token_bucket *local_bucket)
+{
+	struct global_token_bucket *global_bucket = local_bucket->global_bucket;
+
+	local_bucket->withdraw_batch_size = spdk_min(local_bucket->withdraw_batch_size +
+					    global_bucket->additive_increase_step,
+					    global_bucket->max_withdraw_batch_size);
+}
+
+static inline void
+local_token_bucket_decrease_batch(struct local_token_bucket *local_bucket)
+{
+	struct global_token_bucket *global_bucket = local_bucket->global_bucket;
+
+	local_bucket->withdraw_batch_size = spdk_max(local_bucket->withdraw_batch_size >> 1,
+					    global_bucket->min_withdraw_batch_size);
+}
+
 /*
  * The core function to consume tokens, implementing Additive Increase Multiplicative Decrease
  * (AIMD) algorithm to withdraw tokens from the global bucket.
@@ -1091,7 +1110,6 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 {
 	struct global_token_bucket *global_bucket = local_bucket->global_bucket;
 	int64_t shortfall;
-	uint64_t additive_increase_step, max_withdraw_batch_size, min_withdraw_batch_size;
 	uint64_t claimed, actual_withdrawn;
 
 	if (global_bucket->avg_rate == UINT64_MAX) {
@@ -1105,10 +1123,6 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 		return true;
 	}
 
-	additive_increase_step = global_bucket->additive_increase_step;
-	max_withdraw_batch_size = global_bucket->max_withdraw_batch_size;
-	min_withdraw_batch_size = global_bucket->min_withdraw_batch_size;
-
 	/* Move from 'guaranteed' mailbox to 'tokens' wallet. */
 	claimed = atomic_sub_floor(&local_bucket->refill_grant, local_bucket->withdraw_batch_size);
 	if (claimed > 0) {
@@ -1117,10 +1131,7 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 
 		if (claimed == local_bucket->withdraw_batch_size) {
 			/* Full claim: Apply Additive Increase. */
-			local_bucket->withdraw_batch_size += additive_increase_step;
-			if (local_bucket->withdraw_batch_size > max_withdraw_batch_size) {
-				local_bucket->withdraw_batch_size = max_withdraw_batch_size;
-			}
+			local_token_bucket_increase_batch(local_bucket);
 
 			if (local_bucket->tokens >= tokens_needed) {
 				local_bucket->tokens -= tokens_needed;
@@ -1144,10 +1155,7 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 
 			if (actual_withdrawn == local_bucket->withdraw_batch_size) {
 				/* Full withdrawal: Apply Additive Increase. */
-				local_bucket->withdraw_batch_size += additive_increase_step;
-				if (local_bucket->withdraw_batch_size > max_withdraw_batch_size) {
-					local_bucket->withdraw_batch_size = max_withdraw_batch_size;
-				}
+				local_token_bucket_increase_batch(local_bucket);
 			} else {
 				/* Partial withdrawal: Keep the current batch size.
 				 * Global bucket is under pressure but we could still make progress.
@@ -1155,10 +1163,7 @@ _local_token_bucket_consume(struct local_token_bucket *local_bucket, uint64_t to
 			}
 		} else {
 			/* Failed withdrawal: Apply Multiplicative Decrease. */
-			local_bucket->withdraw_batch_size >>= 1;
-			if (local_bucket->withdraw_batch_size < min_withdraw_batch_size) {
-				local_bucket->withdraw_batch_size = min_withdraw_batch_size;
-			}
+			local_token_bucket_decrease_batch(local_bucket);
 
 			/* Give up immediately to give time for the global bucket to refill and
 			 * give an opportunity for other less aggressive local buckets.
