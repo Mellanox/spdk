@@ -1822,7 +1822,7 @@ def bdev_burst_qos_set_limit(
         burst_size: The burst limit (Relevant only for burst_ready mode). (optional)
         max_burst_rate: Peak rate allowed during a burst (Relevant only for earned_burst mode). (optional)
         max_burst_time_in_sec: The maximum duration max_burst_rate can be sustained (Relevant only for earned_burst mode). (optional)
-        refill_period_us: Requested refill period in microseconds. With a
+        refill_period_us: Requested refill period in microseconds. Default 100000. With a
             per_core_guaranteed_refill, a lower bound only. (optional)
         per_core_guaranteed_refill: 0, the default, shares each refill among the cores by their
             demand. Otherwise, the tokens every core is guaranteed from each refill. Multiplied

@@ -3356,7 +3356,8 @@ If qos_mode is burst_ready, rate limiter starts ready to burst immediately.
 If qos_mode is earned_burst, rate limiter starts like strict leaky bucket, but can burst later if credits are earned.
 
 per_core_guaranteed_refill defaults to 0, which shares each refill among the active cores by their
-demand. The refill period is then refill_period_us, rounded up to a whole tick_period_us.
+demand. The refill period is then refill_period_us, 100 ms by default, rounded up to a whole
+tick_period_us.
 
 A per_core_guaranteed_refill other than 0 gives every core that is not idle that fixed share
 instead, and the refill period is derived from per_core_guaranteed_refill rather than taken from
@@ -3392,7 +3393,7 @@ an alias for `-i`/`--per-core-guaranteed-refill`.
  burst_size                 | Optional   | number | The burst limit, in the same unit as avg_rate (Relevant only if qos_mode is burst_ready).
  max_burst_rate             | Optional   | number | Peak rate allowed during a burst (Relevant only if qos_mode is earned_burst).
  max_burst_time_in_sec      | Optional   | number | The maximum duration max_burst_rate can be sustained (Relevant only if qos_mode is earned_burst).
- refill_period_us           | Optional   | number | Refill period in microseconds, a lower bound if per_core_guaranteed_refill is not 0 (default 0, meaning one tick)
+ refill_period_us           | Optional   | number | Refill period in microseconds, a lower bound if per_core_guaranteed_refill is not 0 (default 0, meaning 100 ms)
  per_core_guaranteed_refill | Optional   | number | Tokens every core is guaranteed from each refill; sets the refill period (default is 0, sharing each refill by demand)
  io_burst                   | Optional   | number | Legacy alias for per_core_guaranteed_refill
  max_withdraw_batch_size    | Optional   | number | Max withdraw batch size for this bucket (default is per-metric global option)

@@ -24,6 +24,7 @@
 #define BDEV_QOS_MIN_BYTE_PER_SEC		(1024 * 1024)
 #define BDEV_QOS_DEFAULT_RETRY_BUDGET		256
 #define BDEV_QOS_IDLE_REFILLS			4
+#define BDEV_QOS_DEFAULT_REFILL_PERIOD_US	100000
 
 /** Metric controlled by QoS rate limit */
 enum bdev_qos_metric {
@@ -1193,8 +1194,8 @@ global_token_bucket_remove_local_bucket(struct global_token_bucket *global_bucke
  * \param max_burst_rate Peak rate allowed during a burst (Relevant only for earned_burst mode).
  * \param max_burst_time_in_sec The maximum duration max_burst_rate can be sustained (Relevant
  *                              only for earned_burst mode).
- * \param refill_period_us Requested refill period in microseconds. A lower bound only when
- *                         per_core_guaranteed_refill is not 0.
+ * \param refill_period_us Requested refill period in microseconds, 100 ms if 0. A lower
+ *                         bound only when per_core_guaranteed_refill is not 0.
  * \param per_core_guaranteed_refill Tokens every core is guaranteed from each refill, and so
  *                                   the most it can spend without reaching the shared pool.
  *                                   Multiplied by the core count to derive the refill period.
@@ -1263,9 +1264,11 @@ global_token_bucket_set(struct global_token_bucket *global_bucket, uint64_t avg_
 		SPDK_WARNLOG("Round up it to %" PRIu64 "\n", avg_rate);
 	}
 
-	/* Sanitize user input. */
+	/* Sanitize user input. A period of one tick leaves too few tokens per refill
+	 * for an even share to be of use at a low rate on many cores.
+	 */
 	if (refill_period_us == 0) {
-		refill_period_us = g_qos_opts.tick_period_us;
+		refill_period_us = BDEV_QOS_DEFAULT_REFILL_PERIOD_US;
 	}
 
 	/* Align to the tick resolution. */

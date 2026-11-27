@@ -1396,7 +1396,8 @@ burst_qos_set_limit_params(void)
 	poll_threads();
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(iops_bucket->per_core_guaranteed_refill == 0);
-	CU_ASSERT(iops_bucket->refill_period_ticks == 1);
+	/* An omitted refill period is 100 ms. */
+	CU_ASSERT(iops_bucket->refill_period_ticks == 100000 / UT_TICK_US);
 
 	/* A batch smaller than the minimum of the metric could not serve one I/O. */
 	opts = (struct bdev_burst_qos_limit_opts) {
@@ -2926,6 +2927,9 @@ ut_load_params_init(struct ut_load_params *params)
 	params->avg_rate = 71000;
 	params->io_num_blocks = 1;
 	params->rtt_us = 100;
+	/* The loads are sized for refills every tick. */
+	params->refill_period_us = UT_TICK_US;
+	params->iops_refill_period_us = UT_TICK_US;
 	params->warmup_periods = 10;
 	params->measure_periods = 200;
 }
@@ -2936,7 +2940,7 @@ ut_load_params_init(struct ut_load_params *params)
  * over the cores does not change the rate.
  *
  * Shared by demand, the refill period stays at the requested 10 ms and the
- * rate does not change either.
+ * rate does not change either. Neither does it at the default period of 100 ms.
  */
 static void
 burst_qos_load_uneven(void)
@@ -2962,6 +2966,16 @@ burst_qos_load_uneven(void)
 		ut_load_set_qd(&params, num_ch[i], UT_LOAD_MAX_QD / num_ch[i]);
 		rate = ut_load_run(&params);
 		CU_ASSERT(g_load.period_us == 10000);
+		CU_ASSERT(rate <= params.avg_rate);
+		CU_ASSERT(rate >= params.avg_rate * 99 / 100);
+	}
+
+	params.refill_period_us = 0;
+
+	for (i = 0; i < SPDK_COUNTOF(num_ch); i++) {
+		ut_load_set_qd(&params, num_ch[i], UT_LOAD_MAX_QD / num_ch[i]);
+		rate = ut_load_run(&params);
+		CU_ASSERT(g_load.period_us == 100000);
 		CU_ASSERT(rate <= params.avg_rate);
 		CU_ASSERT(rate >= params.avg_rate * 99 / 100);
 	}
