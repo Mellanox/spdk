@@ -18,6 +18,19 @@ stages:
   - test
   - post-test
 
+check-mr-issue:
+  tags: [vm_host, x86_64]
+  stage: pre-test
+  variables:
+    GIT_STRATEGY: none
+    GIT_SUBMODULE_STRATEGY: none
+  script:
+    - |
+      if ! printf '%s\n' "${CI_MERGE_REQUEST_DESCRIPTION:-}" | grep -qE '^[[:blank:]]*Issue:[[:blank:]]*[^[:space:]]'; then
+        echo 'Add a populated Issue: line (or Issue: NA) near the top of the MR description, then retry this job.'
+        exit 1
+      fi
+
 .autotest-template:
   tags: [vm_host, x86_64]
   stage: test
