@@ -3124,6 +3124,25 @@ nvme_tcp_req_complete(struct nvme_tcp_req *tcp_req,
 	_nvme_tcp_req_complete(tcp_req, tqpair, rsp);
 }
 
+/* An AER stays outstanding until the controller reports an event, and a Keep Alive is sent
+ * periodically, so either may be outstanding whenever the admin queue is disconnected.
+ */
+static inline bool
+nvme_tcp_req_print_on_abort(struct nvme_tcp_req *tcp_req)
+{
+	if (!nvme_qpair_is_admin_queue(tcp_req->req.qpair)) {
+		return true;
+	}
+
+	switch (tcp_req->req.cmd.opc) {
+	case SPDK_NVME_OPC_ASYNC_EVENT_REQUEST:
+	case SPDK_NVME_OPC_KEEP_ALIVE:
+		return false;
+	default:
+		return true;
+	}
+}
+
 static void
 nvme_tcp_qpair_abort_reqs(struct spdk_nvme_qpair *qpair, uint32_t dnr)
 {
@@ -3143,7 +3162,7 @@ nvme_tcp_qpair_abort_reqs(struct spdk_nvme_qpair *qpair, uint32_t dnr)
 			tcp_req = TAILQ_NEXT(tcp_req, link);
 			continue;
 		}
-		nvme_tcp_req_complete(tcp_req, tqpair, &cpl, true);
+		nvme_tcp_req_complete(tcp_req, tqpair, &cpl, nvme_tcp_req_print_on_abort(tcp_req));
 		tcp_req = TAILQ_FIRST(&tqpair->outstanding_reqs);
 	}
 }
