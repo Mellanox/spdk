@@ -1895,6 +1895,33 @@ test_nvme_ctrlr_fail(void)
 }
 
 static void
+test_nvme_ctrlr_keep_alive_failed(void)
+{
+	struct spdk_nvme_ctrlr	ctrlr = {};
+	int rc;
+
+	/* nvme_qpair_submit_request() asserts on anything but an AER, so a Keep Alive
+	 * submitted here fails the test.
+	 */
+	ctrlr.is_failed = true;
+	ctrlr.keep_alive_interval_ticks = 100;
+	ctrlr.next_keep_alive_tick = 0;
+
+	MOCK_SET(spdk_get_ticks, 1000);
+	rc = nvme_ctrlr_keep_alive(&ctrlr);
+	CU_ASSERT(rc == -ENXIO);
+	CU_ASSERT(ctrlr.next_keep_alive_tick == 1100);
+
+	/* Not due yet. */
+	MOCK_SET(spdk_get_ticks, 1050);
+	rc = nvme_ctrlr_keep_alive(&ctrlr);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(ctrlr.next_keep_alive_tick == 1100);
+
+	MOCK_CLEAR(spdk_get_ticks);
+}
+
+static void
 test_nvme_ctrlr_construct_intel_support_log_page_list(void)
 {
 	bool	res;
@@ -3902,6 +3929,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_nvme_ctrlr_init_set_num_queues);
 	CU_ADD_TEST(suite, test_nvme_ctrlr_reset_num_queues);
 	CU_ADD_TEST(suite, test_nvme_ctrlr_init_set_keep_alive_timeout);
+	CU_ADD_TEST(suite, test_nvme_ctrlr_keep_alive_failed);
 	CU_ADD_TEST(suite, test_nvme_ctrlr_init_identify_iocs);
 	CU_ADD_TEST(suite, test_nvme_ctrlr_init_identify_uuid_list);
 	CU_ADD_TEST(suite, test_alloc_io_qpair_fail);

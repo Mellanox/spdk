@@ -5021,6 +5021,12 @@ nvme_ctrlr_keep_alive(struct spdk_nvme_ctrlr *ctrlr)
 		return rc;
 	}
 
+	if (spdk_unlikely(ctrlr->is_failed)) {
+		/* A pending reset re-enables keep-alive after reconnecting. */
+		ctrlr->next_keep_alive_tick = now + ctrlr->keep_alive_interval_ticks;
+		return -ENXIO;
+	}
+
 	req = nvme_allocate_request_null(ctrlr->adminq, nvme_keep_alive_completion, NULL);
 	if (req == NULL) {
 		return rc;
