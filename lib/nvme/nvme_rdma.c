@@ -253,6 +253,8 @@ struct nvme_rdma_qpair {
 	uint8_t					stale_conn_retry_count;
 	bool					need_destroy;
 	bool					connected;
+	/* One timeout snapshot already logged for this incident. */
+	bool					timeout_logged;
 	TAILQ_ENTRY(nvme_rdma_qpair)		link_connecting;
 
 	TAILQ_ENTRY(nvme_rdma_qpair)		link_to_fail;
@@ -1468,6 +1470,7 @@ nvme_rdma_ctrlr_connect_qpair_poll(struct spdk_nvme_ctrlr *ctrlr,
 				}
 			} else {
 				rqpair->state = NVME_RDMA_QPAIR_STATE_RUNNING;
+				rqpair->timeout_logged = false;
 				nvme_qpair_set_state(qpair, NVME_QPAIR_CONNECTED);
 			}
 		} else if (rc != -EAGAIN) {
@@ -1478,6 +1481,7 @@ nvme_rdma_ctrlr_connect_qpair_poll(struct spdk_nvme_ctrlr *ctrlr,
 		rc = nvme_fabric_qpair_authenticate_poll(qpair);
 		if (rc == 0) {
 			rqpair->state = NVME_RDMA_QPAIR_STATE_RUNNING;
+			rqpair->timeout_logged = false;
 			nvme_qpair_set_state(qpair, NVME_QPAIR_CONNECTED);
 		}
 		break;
@@ -2973,6 +2977,130 @@ nvme_rdma_qpair_abort_reqs(struct spdk_nvme_qpair *qpair, uint32_t dnr)
 	}
 }
 
+static const char *
+nvme_rdma_qpair_rdma_state_name(enum nvme_rdma_qpair_state state)
+{
+	static const char *names[] = {
+		"invalid",
+		"stale_conn",
+		"initializing",
+		"fabric_connect_send",
+		"fabric_connect_poll",
+		"authenticating",
+		"running",
+		"exiting",
+		"lingering",
+		"exited",
+	};
+
+	if ((uint32_t)state < SPDK_COUNTOF(names)) {
+		return names[state];
+	}
+	return "unknown";
+}
+
+/* True only when nvme_request_check_timeout() is about to mark this request and
+ * invoke the timeout callback. Used so the snapshot is emitted once, before
+ * bdev_nvme resets the controller and drops the rdma_req. */
+static bool
+nvme_rdma_req_timeout_elapsed(struct nvme_request *req,
+			      struct spdk_nvme_ctrlr_process *active_proc,
+			      uint64_t now)
+{
+	struct spdk_nvme_qpair *qpair = req->qpair;
+	struct spdk_nvme_ctrlr *ctrlr = qpair->ctrlr;
+	uint64_t timeout_ticks = active_proc->timeout_io_ticks;
+
+	if (req->timed_out || req->submit_tick == 0) {
+		return false;
+	}
+
+	if (nvme_qpair_is_admin_queue(qpair)) {
+		if (req->cmd.opc == SPDK_NVME_OPC_ASYNC_EVENT_REQUEST) {
+			return false;
+		}
+		timeout_ticks = active_proc->timeout_admin_ticks;
+		if (req->cmd.opc == SPDK_NVME_OPC_KEEP_ALIVE && ctrlr->opts.keep_alive_timeout_ms) {
+			timeout_ticks = ctrlr->opts.keep_alive_timeout_ms * spdk_get_ticks_hz() / SPDK_SEC_TO_MSEC;
+		}
+		if (req->pid != g_spdk_nvme_pid) {
+			return false;
+		}
+	}
+
+	return req->submit_tick + timeout_ticks <= now;
+}
+
+static uint32_t
+nvme_rdma_count_queued_reqs(struct spdk_nvme_qpair *qpair)
+{
+	struct nvme_request *req;
+	uint32_t count = 0;
+
+	STAILQ_FOREACH(req, &qpair->queued_req, stailq) {
+		count++;
+	}
+	return count;
+}
+
+static void
+__attribute__((noinline))
+nvme_rdma_log_timeout_snapshot(struct nvme_rdma_qpair *rqpair,
+			       struct spdk_nvme_rdma_req *oldest, uint64_t now)
+{
+	struct spdk_nvme_rdma_req *rdma_req;
+	struct nvme_request *req = oldest->req;
+	uint64_t hz = spdk_get_ticks_hz();
+	uint64_t age_ms = 0;
+	uint32_t none = 0, send_only = 0, recv_only = 0, both = 0, accel = 0;
+	uint16_t recvs = 0;
+
+	if (hz != 0 && now >= req->submit_tick) {
+		age_ms = (now - req->submit_tick) * 1000 / hz;
+	}
+	if (rqpair->rsps != NULL) {
+		recvs = rqpair->rsps->current_num_recvs;
+	}
+
+	TAILQ_FOREACH(rdma_req, &rqpair->outstanding_reqs, link) {
+		if (rdma_req->in_progress_accel) {
+			accel++;
+		}
+		switch (rdma_req->completion_flags & (NVME_RDMA_SEND_COMPLETED | NVME_RDMA_RECV_COMPLETED)) {
+		case 0:
+			none++;
+			break;
+		case NVME_RDMA_SEND_COMPLETED:
+			send_only++;
+			break;
+		case NVME_RDMA_RECV_COMPLETED:
+			recv_only++;
+			break;
+		default:
+			both++;
+			break;
+		}
+	}
+
+	NVME_QPAIR_NOTICELOG(&rqpair->qpair,
+			     "timeout snapshot qid %u qp_num %d rdma_state %s qpair_state %s\n"
+			     "failure %u cid %u opc 0x%x nsid %u\n"
+			     "cdw10 0x%x cdw11 0x%x cdw12 0x%x flags 0x%x\n"
+			     "accel %u age_ms %"PRIu64" outstanding %u/%u\n"
+			     "sends %u recvs %u queued %u flags_none %u\n"
+			     "send_only %u recv_only %u both %u accel_reqs %u\n",
+			     rqpair->qpair.id, rqpair->qp_num,
+			     nvme_rdma_qpair_rdma_state_name(rqpair->state),
+			     nvme_qpair_state_string(rqpair->qpair.state),
+			     rqpair->qpair.transport_failure_reason,
+			     oldest->id, req->cmd.opc, req->cmd.nsid, req->cmd.cdw10, req->cmd.cdw11, req->cmd.cdw12,
+			     oldest->completion_flags, oldest->in_progress_accel, age_ms,
+			     rqpair->num_outstanding_reqs, rqpair->num_entries,
+			     rqpair->current_num_sends, recvs,
+			     nvme_rdma_count_queued_reqs(&rqpair->qpair),
+			     none, send_only, recv_only, both, accel);
+}
+
 static void
 nvme_rdma_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 {
@@ -2981,6 +3109,7 @@ nvme_rdma_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 	struct nvme_rdma_qpair *rqpair = nvme_rdma_qpair(qpair);
 	struct spdk_nvme_ctrlr *ctrlr = qpair->ctrlr;
 	struct spdk_nvme_ctrlr_process *active_proc;
+	bool saw_timed_out = false;
 
 	/* Don't check timeouts during controller initialization. */
 	if (ctrlr->state != NVME_CTRLR_STATE_READY) {
@@ -3002,6 +3131,31 @@ nvme_rdma_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 	TAILQ_FOREACH_SAFE(rdma_req, &rqpair->outstanding_reqs, link, tmp) {
 		assert(rdma_req->req != NULL);
 
+		/*
+		 * outstanding_reqs is in submission order. Snapshot the oldest
+		 * newly expired request once per incident, before reset drops
+		 * the rdma_req. Reset is asynchronous, so a local flag would
+		 * log again on the next poll. Keep timeout_logged set while any
+		 * already-timed-out request is still outstanding. Clear it when
+		 * this walk sees none, including an empty list: the request can
+		 * complete on this connection without reaching RUNNING.
+		 */
+		if (spdk_unlikely(rdma_req->req->timed_out)) {
+			saw_timed_out = true;
+		} else if (rdma_req->req->submit_tick != 0) {
+			if (nvme_rdma_req_timeout_elapsed(rdma_req->req, active_proc, t02)) {
+				/* Nothing already timed out is still outstanding. */
+				if (!saw_timed_out) {
+					rqpair->timeout_logged = false;
+				}
+				if (!rqpair->timeout_logged) {
+					nvme_rdma_log_timeout_snapshot(rqpair, rdma_req, t02);
+					rqpair->timeout_logged = true;
+				}
+				saw_timed_out = true;
+			}
+		}
+
 		if (nvme_request_check_timeout(rdma_req->req, rdma_req->id, active_proc, t02)) {
 			/*
 			 * The requests are in order, so as soon as one has not timed out,
@@ -3009,6 +3163,10 @@ nvme_rdma_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 			 */
 			break;
 		}
+	}
+
+	if (spdk_unlikely(rqpair->timeout_logged && !saw_timed_out)) {
+		rqpair->timeout_logged = false;
 	}
 }
 
