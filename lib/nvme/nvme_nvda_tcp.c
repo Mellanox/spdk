@@ -131,7 +131,9 @@ struct nvme_tcp_qpair {
 			uint16_t closed: 1;
 			uint16_t stop_receiving: 1;
 			uint16_t connect_notified: 1;
-			uint16_t reserved : 3;
+			/* One timeout snapshot already logged for this incident. */
+			uint16_t timeout_logged: 1;
+			uint16_t reserved : 2;
 		} flags;
 		uint16_t flags_raw;
 	};
@@ -4638,6 +4640,433 @@ nvme_tcp_read_pdu(struct nvme_tcp_qpair *tqpair, uint32_t *reaped, uint32_t max_
 	return rc > 0 ? 0 : rc;
 }
 
+static const char *
+nvme_tcp_qpair_tcp_state_name(uint8_t state)
+{
+	static const char *const names[] = {
+		[NVME_TCP_QPAIR_STATE_INVALID] = "INVALID",
+		[NVME_TCP_QPAIR_STATE_CONNECTING] = "CONNECTING",
+		[NVME_TCP_QPAIR_STATE_SOCK_CONNECT_FAIL] = "SOCK_CONNECT_FAIL",
+		[NVME_TCP_QPAIR_STATE_SOCK_CONNECTED] = "SOCK_CONNECTED",
+		[NVME_TCP_QPAIR_STATE_ICREQ_SEND] = "ICREQ_SEND",
+		[NVME_TCP_QPAIR_STATE_ICRESP_WAIT] = "ICRESP_WAIT",
+		[NVME_TCP_QPAIR_STATE_ICRESP_RECEIVED] = "ICRESP_RECEIVED",
+		[NVME_TCP_QPAIR_STATE_FABRIC_CONNECT_SEND] = "FABRIC_CONNECT_SEND",
+		[NVME_TCP_QPAIR_STATE_FABRIC_CONNECT_POLL] = "FABRIC_CONNECT_POLL",
+		[NVME_TCP_QPAIR_STATE_RUNNING] = "RUNNING",
+		[NVME_TCP_QPAIR_STATE_EXITING] = "EXITING",
+		[NVME_TCP_QPAIR_STATE_EXITED] = "EXITED",
+	};
+
+	if (state < SPDK_COUNTOF(names) && names[state] != NULL) {
+		return names[state];
+	}
+	return "UNKNOWN";
+}
+
+static const char *
+nvme_tcp_recv_state_name(uint8_t state)
+{
+	static const char *const names[] = {
+		[NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_READY] = "AWAIT_PDU_READY",
+		[NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_CH] = "AWAIT_PDU_CH",
+		[NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PSH] = "AWAIT_PDU_PSH",
+		[NVME_TCP_PDU_RECV_STATE_AWAIT_REQ] = "AWAIT_REQ",
+		[NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PAYLOAD] = "AWAIT_PDU_PAYLOAD",
+		[NVME_TCP_PDU_RECV_STATE_QUIESCING] = "QUIESCING",
+		[NVME_TCP_PDU_RECV_STATE_ERROR] = "ERROR",
+	};
+
+	if (state < SPDK_COUNTOF(names) && names[state] != NULL) {
+		return names[state];
+	}
+	return "UNKNOWN";
+}
+
+static const char *
+nvme_tcp_pdu_type_name(uint8_t pdu_type)
+{
+	switch (pdu_type) {
+	case SPDK_NVME_TCP_PDU_TYPE_IC_REQ:
+		return "IC_REQ";
+	case SPDK_NVME_TCP_PDU_TYPE_IC_RESP:
+		return "IC_RESP";
+	case SPDK_NVME_TCP_PDU_TYPE_H2C_TERM_REQ:
+		return "H2C_TERM_REQ";
+	case SPDK_NVME_TCP_PDU_TYPE_C2H_TERM_REQ:
+		return "C2H_TERM_REQ";
+	case SPDK_NVME_TCP_PDU_TYPE_CAPSULE_CMD:
+		return "CAPSULE_CMD";
+	case SPDK_NVME_TCP_PDU_TYPE_CAPSULE_RESP:
+		return "CAPSULE_RESP";
+	case SPDK_NVME_TCP_PDU_TYPE_H2C_DATA:
+		return "H2C_DATA";
+	case SPDK_NVME_TCP_PDU_TYPE_C2H_DATA:
+		return "C2H_DATA";
+	case SPDK_NVME_TCP_PDU_TYPE_R2T:
+		return "R2T";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+static const char *
+nvme_tcp_req_state_name(uint8_t state)
+{
+	switch (state) {
+	case NVME_TCP_REQ_FREE:
+		return "FREE";
+	case NVME_TCP_REQ_ACTIVE:
+		return "ACTIVE";
+	case NVME_TCP_REQ_ACTIVE_R2T:
+		return "ACTIVE_R2T";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+/* Admin expiry rules match nvme_request_check_timeout(). */
+static bool
+nvme_tcp_admin_req_expired(struct nvme_request *req,
+			   struct spdk_nvme_ctrlr_process *active_proc,
+			   uint64_t now_tick)
+{
+	struct spdk_nvme_ctrlr *ctrlr = req->qpair->ctrlr;
+	uint64_t timeout_ticks = active_proc->timeout_admin_ticks;
+
+	if (req->cmd.opc == SPDK_NVME_OPC_ASYNC_EVENT_REQUEST ||
+	    req->pid != g_spdk_nvme_pid) {
+		return false;
+	}
+
+	if (req->cmd.opc == SPDK_NVME_OPC_KEEP_ALIVE && ctrlr->opts.keep_alive_timeout_ms) {
+		timeout_ticks = ctrlr->opts.keep_alive_timeout_ms * spdk_get_ticks_hz() / SPDK_SEC_TO_MSEC;
+	}
+
+	return req->submit_tick + timeout_ticks <= now_tick;
+}
+
+static uint64_t
+nvme_tcp_elapsed_ms(uint64_t now_tick, uint64_t submit_tick, uint64_t hz)
+{
+	uint64_t delta;
+
+	if (hz == 0 || submit_tick == 0 || now_tick < submit_tick) {
+		return 0;
+	}
+
+	/* (delta * 1000) / hz wraps uint64_t after weeks at GHz tick rates. */
+	delta = now_tick - submit_tick;
+	return (delta / hz) * 1000 + (delta % hz) * 1000 / hz;
+}
+
+/* AWAIT_PDU_READY moves to AWAIT_PDU_CH before any byte is read. */
+static bool
+nvme_tcp_recv_pdu_partial(struct nvme_tcp_qpair *tqpair)
+{
+	struct nvme_tcp_pdu *pdu = tqpair->recv_pdu;
+
+	if (pdu == NULL) {
+		return false;
+	}
+
+	switch (tqpair->recv_state) {
+	case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_CH:
+		return pdu->ch_valid_bytes != 0;
+	case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PSH:
+		return true;
+	case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PAYLOAD:
+		return pdu->data_len != 0 || pdu->rw_offset != 0;
+	default:
+		return false;
+	}
+}
+
+/* C2H digest offload queued locally because no accel task was available. */
+static bool
+nvme_tcp_req_accel_nomem(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *tcp_req)
+{
+	struct nvme_tcp_pdu *pdu;
+
+	if (!tqpair->flags.has_accel_nomem_pdus) {
+		return false;
+	}
+
+	TAILQ_FOREACH(pdu, &tqpair->accel_nomem_queue, tailq) {
+		if (pdu->req == tcp_req) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * One snapshot per qpair per incident, taken before timeout_cb aborts the
+ * queue. Called only after a request has already expired.
+ */
+static void
+__attribute__((noinline))
+nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *expired_req,
+			   uint64_t now_tick)
+{
+	struct nvme_tcp_req *tcp_req;
+	struct nvme_request *queued_req;
+	struct nvme_tcp_pdu *pdu;
+	const char *stall = "none";
+	uint64_t ticks_hz = spdk_get_ticks_hz();
+	uint64_t max_age_ms = 0;
+	uint64_t submitted = 0;
+	uint64_t data_pdus = 0;
+	uint64_t rx_buf_fallback = 0;
+	uint64_t rx_iov_fallback = 0;
+	uint32_t queued = 0;
+	uint32_t reqs = 0;
+	uint32_t in_accel = 0;
+	uint32_t accel_nomem = 0;
+	uint32_t iobuf = 0;
+	uint32_t no_send_ack = 0;
+	uint32_t h2c = 0;
+	uint32_t wait_r2t = 0;
+	uint32_t wait_resp = 0;
+	uint32_t wait_c2h = 0;
+	uint32_t c2h_partial = 0;
+	uint32_t data_done = 0;
+	uint32_t other = 0;
+	uint32_t top = 0;
+
+	TAILQ_FOREACH(tcp_req, &tqpair->outstanding_reqs, link) {
+		enum spdk_nvme_data_transfer xfer;
+		uint64_t age_ms = nvme_tcp_elapsed_ms(now_tick, tcp_req->req.submit_tick, ticks_hz);
+
+		max_age_ms = spdk_max(max_age_ms, age_ms);
+		reqs++;
+		xfer = spdk_nvmf_cmd_get_data_transfer(&tcp_req->req.cmd);
+
+		if (tcp_req->ordering.bits.in_progress_accel) {
+			in_accel++;
+		} else if (tcp_req->ordering.bits.iobuf_pending) {
+			iobuf++;
+		} else if (!tcp_req->ordering.bits.send_ack) {
+			no_send_ack++;
+		} else if (tcp_req->ordering.bits.data_recv) {
+			data_done++;
+		} else if (tcp_req->ordering.bits.state == NVME_TCP_REQ_ACTIVE_R2T ||
+			   tcp_req->r2tl_remain != 0 ||
+			   tcp_req->ordering.bits.h2c_send_waiting_ack ||
+			   tcp_req->active_r2ts != 0) {
+			h2c++;
+		} else if (xfer == SPDK_NVME_DATA_HOST_TO_CONTROLLER &&
+			   (tcp_req->ordering.bits.in_capsule_data ||
+			    tcp_req->datao >= tcp_req->req.payload.size)) {
+			/* In-capsule data or the final H2C has been sent. */
+			wait_resp++;
+		} else if (xfer == SPDK_NVME_DATA_HOST_TO_CONTROLLER) {
+			wait_r2t++;
+		} else if (nvme_tcp_req_accel_nomem(tqpair, tcp_req)) {
+			/* Payload is buffered; the digest offload task was not queued. */
+			accel_nomem++;
+		} else if (xfer == SPDK_NVME_DATA_CONTROLLER_TO_HOST &&
+			   tcp_req->req.payload.size != 0 &&
+			   tcp_req->datao >= tcp_req->req.payload.size) {
+			/* Final C2H without SUCCESS leaves data_recv clear. */
+			wait_resp++;
+		} else if (xfer == SPDK_NVME_DATA_CONTROLLER_TO_HOST && tcp_req->datao != 0) {
+			c2h_partial++;
+		} else if (xfer == SPDK_NVME_DATA_CONTROLLER_TO_HOST) {
+			wait_c2h++;
+		} else {
+			other++;
+		}
+	}
+
+	if (in_accel > top) {
+		top = in_accel;
+		stall = "in_accel";
+	}
+	if (accel_nomem > top) {
+		top = accel_nomem;
+		stall = "accel_nomem";
+	}
+	if (iobuf > top) {
+		top = iobuf;
+		stall = "iobuf_pending";
+	}
+	if (no_send_ack > top) {
+		top = no_send_ack;
+		stall = "no_send_ack";
+	}
+	if (h2c > top) {
+		top = h2c;
+		stall = "h2c";
+	}
+	if (wait_r2t > top) {
+		top = wait_r2t;
+		stall = "wait_r2t";
+	}
+	if (wait_resp > top) {
+		top = wait_resp;
+		stall = "wait_resp";
+	}
+	if (wait_c2h > top) {
+		top = wait_c2h;
+		stall = "wait_c2h";
+	}
+	if (c2h_partial > top) {
+		top = c2h_partial;
+		stall = "c2h_partial";
+	}
+	if (data_done > top) {
+		top = data_done;
+		stall = "data_done";
+	}
+	if (other > top) {
+		stall = "other";
+	}
+
+	if (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_QUIESCING ||
+	    tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_ERROR) {
+		stall = nvme_tcp_recv_state_name(tqpair->recv_state);
+	} else if (nvme_tcp_recv_pdu_partial(tqpair)) {
+		stall = "recv_partial";
+	}
+
+	STAILQ_FOREACH(queued_req, &tqpair->qpair.queued_req, stailq) {
+		queued++;
+	}
+
+	if (tqpair->stats) {
+		submitted = tqpair->stats->submitted_requests;
+		data_pdus = tqpair->stats->received_data_pdus;
+		rx_buf_fallback = tqpair->stats->rx_buf_fallbacks;
+		rx_iov_fallback = tqpair->stats->rx_iov_fallbacks;
+	}
+
+	NVME_QPAIR_NOTICELOG(&tqpair->qpair,
+			     "tcp timeout qpair: tqpair %p qid %u sock 0x%lx tid %lu\n"
+			     "tcp_state %s recv_state %s stall %s\n"
+			     "outstanding %u/%u queued %u in_accel %u\n"
+			     "accel_nomem %u iobuf %u no_send_ack %u h2c %u\n"
+			     "wait_r2t %u wait_resp %u wait_c2h %u c2h_partial %u\n"
+			     "data_done %u other %u max_age_ms %lu stop_rx %u\n"
+			     "pending_send %u disconnected %u closed %u zcopy_tx %u\n"
+			     "consumed_pkts %u submitted %lu data_pdus %lu\n"
+			     "rx_buf_fallback %lu rx_iov_fallback %lu\n",
+			     tqpair, tqpair->qpair.id, tqpair->xlio_sock,
+			     spdk_get_thread() ? spdk_thread_get_id(spdk_get_thread()) : 0,
+			     nvme_tcp_qpair_tcp_state_name(tqpair->state),
+			     nvme_tcp_recv_state_name(tqpair->recv_state), stall,
+			     reqs, tqpair->num_entries, queued, in_accel, accel_nomem,
+			     iobuf, no_send_ack, h2c, wait_r2t, wait_resp, wait_c2h, c2h_partial,
+			     data_done, other,
+			     max_age_ms,
+			     (unsigned)tqpair->flags.stop_receiving,
+			     (unsigned)tqpair->flags.pending_send,
+			     (unsigned)tqpair->flags.disconnected,
+			     (unsigned)tqpair->flags.closed,
+			     tqpair->zcopy_tx_pdus, tqpair->consumed_packets,
+			     submitted, data_pdus, rx_buf_fallback, rx_iov_fallback);
+
+	if (!nvme_qpair_is_admin_queue(&tqpair->qpair) &&
+	    (expired_req->req.cmd.opc == SPDK_NVME_OPC_READ ||
+	     expired_req->req.cmd.opc == SPDK_NVME_OPC_WRITE)) {
+		uint64_t slba;
+		uint32_t io_len;
+
+		slba = (uint64_t)expired_req->req.cmd.cdw10 |
+		       ((uint64_t)expired_req->req.cmd.cdw11 << 32);
+		io_len = (expired_req->req.cmd.cdw12 & 0xffffu) + 1;
+		NVME_QPAIR_NOTICELOG(&tqpair->qpair,
+				     "tcp timeout req: tqpair %p qid %u cid %u opc %u\n"
+				     "nsid %u io_slba 0x%lx io_len %u payload %u\n"
+				     "age_ms %lu ordering 0x%x state %s\n"
+				     "send_ack %u data_recv %u h2c_wait_ack %u r2t_wait_h2c %u\n"
+				     "in_accel %u in_capsule %u iobuf_pending %u\n"
+				     "datao %u expected_datao %u r2tl %u active_r2t %u\n",
+				     tqpair, tqpair->qpair.id, expired_req->cid,
+				     expired_req->req.cmd.opc, expired_req->req.cmd.nsid,
+				     slba, io_len, expired_req->req.payload.size,
+				     nvme_tcp_elapsed_ms(now_tick, expired_req->req.submit_tick, ticks_hz),
+				     expired_req->ordering.raw,
+				     nvme_tcp_req_state_name(expired_req->ordering.bits.state),
+				     (unsigned)expired_req->ordering.bits.send_ack,
+				     (unsigned)expired_req->ordering.bits.data_recv,
+				     (unsigned)expired_req->ordering.bits.h2c_send_waiting_ack,
+				     (unsigned)expired_req->ordering.bits.r2t_waiting_h2c_complete,
+				     (unsigned)expired_req->ordering.bits.in_progress_accel,
+				     (unsigned)expired_req->ordering.bits.in_capsule_data,
+				     (unsigned)expired_req->ordering.bits.iobuf_pending,
+				     expired_req->datao, expired_req->expected_datao,
+				     expired_req->r2tl_remain, expired_req->active_r2ts);
+	} else {
+		NVME_QPAIR_NOTICELOG(&tqpair->qpair,
+				     "tcp timeout req: tqpair %p qid %u cid %u opc %u\n"
+				     "nsid %u cdw10 0x%x cdw11 0x%x cdw12 0x%x\n"
+				     "payload %u age_ms %lu ordering 0x%x state %s\n"
+				     "send_ack %u data_recv %u h2c_wait_ack %u r2t_wait_h2c %u\n"
+				     "in_accel %u in_capsule %u iobuf_pending %u\n"
+				     "datao %u expected_datao %u r2tl %u active_r2t %u\n",
+				     tqpair, tqpair->qpair.id, expired_req->cid,
+				     expired_req->req.cmd.opc, expired_req->req.cmd.nsid,
+				     expired_req->req.cmd.cdw10, expired_req->req.cmd.cdw11,
+				     expired_req->req.cmd.cdw12, expired_req->req.payload.size,
+				     nvme_tcp_elapsed_ms(now_tick, expired_req->req.submit_tick, ticks_hz),
+				     expired_req->ordering.raw,
+				     nvme_tcp_req_state_name(expired_req->ordering.bits.state),
+				     (unsigned)expired_req->ordering.bits.send_ack,
+				     (unsigned)expired_req->ordering.bits.data_recv,
+				     (unsigned)expired_req->ordering.bits.h2c_send_waiting_ack,
+				     (unsigned)expired_req->ordering.bits.r2t_waiting_h2c_complete,
+				     (unsigned)expired_req->ordering.bits.in_progress_accel,
+				     (unsigned)expired_req->ordering.bits.in_capsule_data,
+				     (unsigned)expired_req->ordering.bits.iobuf_pending,
+				     expired_req->datao, expired_req->expected_datao,
+				     expired_req->r2tl_remain, expired_req->active_r2ts);
+	}
+
+	/*
+	 * AWAIT_PDU_READY moves to AWAIT_PDU_CH before any byte is read.
+	 * psh_len is filled only after the common header is complete, and
+	 * data_len only after the specific header. A reused PDU keeps the
+	 * previous values until then.
+	 */
+	pdu = tqpair->recv_pdu;
+	if (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_READY ||
+	    (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_CH &&
+	     pdu != NULL && pdu->ch_valid_bytes == 0)) {
+		return;
+	}
+
+	if (pdu != NULL) {
+		if (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PAYLOAD) {
+			/* Same total as nvme_tcp_read_pdu(): payload plus data digest. */
+			NVME_QPAIR_NOTICELOG(&tqpair->qpair,
+					     "tcp timeout recv_pdu: tqpair %p qid %u type %s rw %u/%u ch %u psh %u/%u\n",
+					     tqpair, tqpair->qpair.id,
+					     nvme_tcp_pdu_type_name(pdu->hdr.common.pdu_type),
+					     pdu->rw_offset,
+					     pdu->data_len + pdu->ddgst_enable * SPDK_NVME_TCP_DIGEST_LEN,
+					     pdu->ch_valid_bytes, pdu->psh_valid_bytes, pdu->psh_len);
+		} else if (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PSH) {
+			NVME_QPAIR_NOTICELOG(&tqpair->qpair,
+					     "tcp timeout recv_pdu: tqpair %p qid %u type %s ch %u psh %u/%u\n",
+					     tqpair, tqpair->qpair.id,
+					     nvme_tcp_pdu_type_name(pdu->hdr.common.pdu_type),
+					     pdu->ch_valid_bytes, pdu->psh_valid_bytes, pdu->psh_len);
+		} else {
+			NVME_QPAIR_NOTICELOG(&tqpair->qpair,
+					     "tcp timeout recv_pdu: tqpair %p qid %u type %s ch %u\n",
+					     tqpair, tqpair->qpair.id,
+					     nvme_tcp_pdu_type_name(pdu->hdr.common.pdu_type),
+					     pdu->ch_valid_bytes);
+		}
+	} else {
+		NVME_QPAIR_NOTICELOG(&tqpair->qpair,
+				     "tcp timeout recv_pdu: tqpair %p qid %u recv_pdu NULL recv_state %s\n",
+				     tqpair, tqpair->qpair.id, nvme_tcp_recv_state_name(tqpair->recv_state));
+	}
+}
+
 static void
 nvme_tcp_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 {
@@ -4646,6 +5075,7 @@ nvme_tcp_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 	struct nvme_tcp_qpair *tqpair = nvme_tcp_qpair(qpair);
 	struct spdk_nvme_ctrlr *ctrlr = qpair->ctrlr;
 	struct spdk_nvme_ctrlr_process *active_proc;
+	bool saw_timed_out = false;
 
 	/* Don't check timeouts during controller initialization. */
 	if (ctrlr->state != NVME_CTRLR_STATE_READY) {
@@ -4664,7 +5094,41 @@ nvme_tcp_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 	}
 
 	t02 = spdk_get_ticks();
+	/*
+	 * Outstanding requests are ordered by submit time, and
+	 * nvme_request_check_timeout() stops at the first one that has not
+	 * expired. The extra compare below therefore runs only for that
+	 * boundary request. The snapshot must be taken first: timeout_cb
+	 * aborts the qpair and clears the TCP progress bits. Keep the flag
+	 * set while any already-timed-out request is still outstanding, so a
+	 * later command crossing the same threshold does not log again.
+	 * Clear it when no timed-out request remains, including an empty
+	 * walk: that request can complete on this connection without
+	 * returning to RUNNING. A request already past the deadline on
+	 * its first scan then starts a new snapshot.
+	 */
 	TAILQ_FOREACH_SAFE(tcp_req, &tqpair->outstanding_reqs, link, tmp) {
+		if (spdk_unlikely(tcp_req->req.timed_out)) {
+			saw_timed_out = true;
+		} else if (tcp_req->req.submit_tick != 0) {
+			bool expired;
+
+			if (spdk_likely(!nvme_qpair_is_admin_queue(qpair))) {
+				expired = tcp_req->req.submit_tick + active_proc->timeout_io_ticks <= t02;
+			} else {
+				expired = nvme_tcp_admin_req_expired(&tcp_req->req, active_proc, t02);
+			}
+
+			if (spdk_unlikely(expired)) {
+				if (!saw_timed_out || !tqpair->flags.timeout_logged) {
+					nvme_tcp_qpair_log_timeout(tqpair, tcp_req, t02);
+					tqpair->flags.timeout_logged = 1;
+				}
+				/* Younger requests in this same walk must not clear the flag. */
+				saw_timed_out = true;
+			}
+		}
+
 		if (nvme_request_check_timeout(&tcp_req->req, tcp_req->cid, active_proc, t02)) {
 			/*
 			 * The requests are in order, so as soon as one has not timed out,
@@ -4672,6 +5136,10 @@ nvme_tcp_qpair_check_timeout(struct spdk_nvme_qpair *qpair)
 			 */
 			break;
 		}
+	}
+
+	if (spdk_unlikely(tqpair->flags.timeout_logged && !saw_timed_out)) {
+		tqpair->flags.timeout_logged = 0;
 	}
 }
 
@@ -5110,6 +5578,7 @@ nvme_tcp_ctrlr_connect_qpair_poll(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvm
 		rc = nvme_fabric_qpair_connect_poll(&tqpair->qpair);
 		if (rc == 0) {
 			tqpair->state = NVME_TCP_QPAIR_STATE_RUNNING;
+			tqpair->flags.timeout_logged = 0;
 			nvme_qpair_set_state(qpair, NVME_QPAIR_CONNECTED);
 		} else if (rc != -EAGAIN) {
 			SPDK_ERRLOG("Failed to poll NVMe-oF Fabric CONNECT command\n");
