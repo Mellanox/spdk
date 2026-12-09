@@ -4813,6 +4813,7 @@ nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *e
 	struct nvme_tcp_req *tcp_req;
 	struct nvme_request *queued_req;
 	struct nvme_tcp_pdu *pdu;
+	struct xlio_sock_packet *rx_pkt;
 	const char *stall = "none";
 	uint64_t ticks_hz = spdk_get_ticks_hz();
 	uint64_t max_age_ms = 0;
@@ -4834,6 +4835,8 @@ nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *e
 	uint32_t data_done = 0;
 	uint32_t other = 0;
 	uint32_t top = 0;
+	uint32_t rx_pkts = 0;
+	uint64_t rx_bytes = 0;
 
 	TAILQ_FOREACH(tcp_req, &tqpair->outstanding_reqs, link) {
 		enum spdk_nvme_data_transfer xfer;
@@ -4942,6 +4945,21 @@ nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *e
 		rx_iov_fallback = tqpair->stats->rx_iov_fallbacks;
 	}
 
+	/*
+	 * consumed_packets counts packets already removed from received_packets
+	 * and not yet freed. Packets XLIO handed over but the read path never
+	 * walked stay on the list with consumed_packets still 0.
+	 */
+	STAILQ_FOREACH(rx_pkt, &tqpair->received_packets, link) {
+		size_t len = rx_pkt->iov.iov_len;
+
+		if (rx_pkts == 0) {
+			len = tqpair->cur_offset < len ? len - tqpair->cur_offset : 0;
+		}
+		rx_bytes += len;
+		rx_pkts++;
+	}
+
 	NVME_QPAIR_NOTICELOG(&tqpair->qpair,
 			     "tcp timeout qpair: tqpair %p qid %u sock 0x%lx tid %lu\n"
 			     "tcp_state %s recv_state %s stall %s\n"
@@ -4950,8 +4968,8 @@ nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *e
 			     "wait_r2t %u wait_resp %u wait_c2h %u c2h_partial %u\n"
 			     "data_done %u other %u max_age_ms %lu stop_rx %u\n"
 			     "pending_send %u disconnected %u closed %u zcopy_tx %u\n"
-			     "consumed_pkts %u submitted %lu data_pdus %lu\n"
-			     "rx_buf_fallback %lu rx_iov_fallback %lu\n",
+			     "consumed_pkts %u rx_pkts %u rx_bytes %lu pending_events %u\n"
+			     "submitted %lu data_pdus %lu rx_buf_fallback %lu rx_iov_fallback %lu\n",
 			     tqpair, tqpair->qpair.id, tqpair->xlio_sock,
 			     spdk_get_thread() ? spdk_thread_get_id(spdk_get_thread()) : 0,
 			     nvme_tcp_qpair_tcp_state_name(tqpair->state),
@@ -4965,6 +4983,7 @@ nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *e
 			     (unsigned)tqpair->flags.disconnected,
 			     (unsigned)tqpair->flags.closed,
 			     tqpair->zcopy_tx_pdus, tqpair->consumed_packets,
+			     rx_pkts, rx_bytes, (unsigned)tqpair->flags.pending_events,
 			     submitted, data_pdus, rx_buf_fallback, rx_iov_fallback);
 
 	if (!nvme_qpair_is_admin_queue(&tqpair->qpair) &&
