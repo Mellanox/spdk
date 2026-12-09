@@ -4493,6 +4493,16 @@ nvme_tcp_read_pdu(struct nvme_tcp_qpair *tqpair, uint32_t *reaped, uint32_t max_
 	/* The loop here is to allow for several back-to-back state changes. */
 	do {
 		if (*reaped >= max_completions) {
+			/*
+			 * XLIO will not deliver these bytes again. The poll cleared
+			 * pending_events before this read, so arm another poll while
+			 * any of them are still queued.
+			 */
+			if (spdk_unlikely(!STAILQ_EMPTY(&tqpair->received_packets) &&
+					  tqpair->group && !tqpair->flags.pending_events)) {
+				TAILQ_INSERT_TAIL(&tqpair->group->pending_events, tqpair, link);
+				tqpair->flags.pending_events = true;
+			}
 			break;
 		}
 
