@@ -167,6 +167,11 @@ struct nvme_tcp_qpair {
 
 	/* XXX 7 bytes hole, try to pack */
 	/* "Cold" data starts here */
+	/*
+	 * Polls that left AWAIT_PDU_PAYLOAD with data_len 0 while XLIO packets
+	 * were still queued. This return does not read those bytes.
+	 */
+	uint32_t				data_len_zero_cnt;
 	TAILQ_HEAD(, nvme_tcp_pdu)		accel_nomem_queue;
 	uint64_t				icreq_timeout_tsc;
 	struct nvme_tcp_pdu			*send_pdu; /* only for error pdu and init pdu */
@@ -928,6 +933,7 @@ xlio_sock_close(struct nvme_tcp_qpair *tqpair)
 	tqpair->flags_raw = 0;
 	tqpair->flags.shared_stats = shared_stats;
 	tqpair->flags.closed = 1;
+	tqpair->data_len_zero_cnt = 0;
 	tqpair->xlio_sock = 0;
 
 	/* Drop the borrowed buffer-pool pointer before the admin group.
@@ -4594,6 +4600,9 @@ nvme_tcp_read_pdu(struct nvme_tcp_qpair *tqpair, uint32_t *reaped, uint32_t max_
 		case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PAYLOAD:
 			/* check whether the data is valid, if not we just return */
 			if (!pdu->data_len) {
+				if (spdk_unlikely(!STAILQ_EMPTY(&tqpair->received_packets))) {
+					tqpair->data_len_zero_cnt++;
+				}
 				return NVME_TCP_PDU_IN_PROGRESS;
 			}
 
@@ -4979,6 +4988,7 @@ nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *e
 			     "data_done %u other %u max_age_ms %lu stop_rx %u\n"
 			     "pending_send %u disconnected %u closed %u zcopy_tx %u\n"
 			     "consumed_pkts %u rx_pkts %u rx_bytes %lu pending_events %u\n"
+			     "data_len_zero_cnt %u\n"
 			     "submitted %lu data_pdus %lu rx_buf_fallback %lu rx_iov_fallback %lu\n",
 			     tqpair, tqpair->qpair.id, tqpair->xlio_sock,
 			     spdk_get_thread() ? spdk_thread_get_id(spdk_get_thread()) : 0,
@@ -4994,6 +5004,7 @@ nvme_tcp_qpair_log_timeout(struct nvme_tcp_qpair *tqpair, struct nvme_tcp_req *e
 			     (unsigned)tqpair->flags.closed,
 			     tqpair->zcopy_tx_pdus, tqpair->consumed_packets,
 			     rx_pkts, rx_bytes, (unsigned)tqpair->flags.pending_events,
+			     tqpair->data_len_zero_cnt,
 			     submitted, data_pdus, rx_buf_fallback, rx_iov_fallback);
 
 	if (!nvme_qpair_is_admin_queue(&tqpair->qpair) &&
