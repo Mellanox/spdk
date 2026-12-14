@@ -3848,6 +3848,38 @@ test_nvme_numa_id(void)
 }
 
 static void
+test_nvme_ctrlr_identify_id_desc_error(void)
+{
+	struct spdk_nvme_ctrlr ctrlr = {};
+	struct spdk_nvme_ns ns = {};
+	struct spdk_nvme_cpl cpl = {};
+
+	ns.ctrlr = &ctrlr;
+	ns.id = 1;
+
+	/* An unsupported NS ID Descriptor List is ignored. */
+	ctrlr.state = NVME_CTRLR_STATE_WAIT_FOR_IDENTIFY_ID_DESCS;
+	cpl.status.sct = SPDK_NVME_SCT_GENERIC;
+	cpl.status.sc = SPDK_NVME_SC_INVALID_OPCODE;
+	nvme_ctrlr_identify_id_desc_async_done(&ns, &cpl);
+	CU_ASSERT(ctrlr.state == NVME_CTRLR_STATE_IDENTIFY_NS_IOCS_SPECIFIC);
+
+	/* An aborted NS ID Descriptor List fails the initialization. */
+	ctrlr.state = NVME_CTRLR_STATE_WAIT_FOR_IDENTIFY_ID_DESCS;
+	cpl.status.sct = SPDK_NVME_SCT_GENERIC;
+	cpl.status.sc = SPDK_NVME_SC_ABORTED_SQ_DELETION;
+	nvme_ctrlr_identify_id_desc_async_done(&ns, &cpl);
+	CU_ASSERT(ctrlr.state == NVME_CTRLR_STATE_ERROR);
+
+	/* So does a path error. */
+	ctrlr.state = NVME_CTRLR_STATE_WAIT_FOR_IDENTIFY_ID_DESCS;
+	cpl.status.sct = SPDK_NVME_SCT_PATH;
+	cpl.status.sc = SPDK_NVME_SC_INTERNAL_PATH_ERROR;
+	nvme_ctrlr_identify_id_desc_async_done(&ns, &cpl);
+	CU_ASSERT(ctrlr.state == NVME_CTRLR_STATE_ERROR);
+}
+
+static void
 ut_setup(void)
 {
 	/* Registers are set as needed during UT, clear them. */
@@ -3951,6 +3983,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_nvme_transport_ctrlr_ready);
 	CU_ADD_TEST(suite, test_nvme_ctrlr_disable);
 	CU_ADD_TEST(suite, test_nvme_numa_id);
+	CU_ADD_TEST(suite, test_nvme_ctrlr_identify_id_desc_error);
 
 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
 	CU_cleanup_registry();

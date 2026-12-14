@@ -3294,6 +3294,18 @@ nvme_ctrlr_identify_id_desc_async_done(void *arg, const struct spdk_nvme_cpl *cp
 
 	if (nvme_ctrlr_handle_identify_ns_completion(ctrlr, ns, cpl)) {
 		/*
+		 * The command did not reach the controller, e.g. the admin queue was
+		 * disconnected. Ignoring it would leave the namespace without its UUID
+		 * and NGUID, and the controller would look ready with wrong identity data.
+		 */
+		if (spdk_nvme_cpl_is_aborted_sq_deletion(cpl) || spdk_nvme_cpl_is_path_error(cpl)) {
+			NVME_CTRLR_ERRLOG(ctrlr, "Identify NS ID Descriptor List for NSID %u was aborted\n",
+					  ns->id);
+			nvme_ctrlr_set_state(ctrlr, NVME_CTRLR_STATE_ERROR, NVME_TIMEOUT_INFINITE);
+			return;
+		}
+
+		/*
 		 * Many controllers claim to be compatible with NVMe 1.3, however,
 		 * they do not implement NS ID Desc List. Therefore, instead of setting
 		 * the state to NVME_CTRLR_STATE_ERROR, silently ignore the completion
