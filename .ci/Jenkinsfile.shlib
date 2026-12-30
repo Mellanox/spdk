@@ -2,7 +2,7 @@
 
 // load pipeline functions
 // Requires pipeline-github-lib plugin to load library from github
-@Library('github.com/Mellanox/ci-demo@master')
+@Library('github.com/Mellanox/ci-demo@dd088241851073c53674df839fe80a816942fd9f')
 def matrix = new com.mellanox.cicd.Matrix()
 
 def label = "worker-${UUID.randomUUID().toString()}"
