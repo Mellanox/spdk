@@ -24,8 +24,8 @@ export CI_ENV_JNLP_X86="artifactory.nvidia.com/sw-ipp-blossom-sre-docker-local/b
 export CI_ENV_JNLP_AARCH64="artifactory.nvidia.com/sw-ipp-blossom-sre-docker-local/blossom/custom-jnlp-agent:jdk21-java4shell-fix-r2"
 
 # Jenkins Docker image
-export CI_ENV_DOCKER_X86="urm.nvidia.com/quay-remote/podman/stable:v5.3.2"
-export CI_ENV_DOCKER_AARCH64="urm.nvidia.com/quay-remote/podman/stable:v5.3.2"
+export CI_ENV_DOCKER_X86="artifactory.pdx.nvidia.com/quay-remote/podman/stable:v5.3.2"
+export CI_ENV_DOCKER_AARCH64="artifactory.pdx.nvidia.com/quay-remote/podman/stable:v5.3.2"
 
 
 # Change this revision number always when you make any
